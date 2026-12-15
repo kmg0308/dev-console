@@ -45,6 +45,7 @@ pub enum DashboardAccountState {
 pub struct DashboardSnapshot {
     pub generated_at: DateTime<Utc>,
     pub selection: DashboardSelection,
+    pub effective_bucket: String,
     pub event_count: usize,
     pub session_count: usize,
     pub total: TokenUsage,
@@ -172,64 +173,146 @@ pub fn compose_dashboard<Tz: TimeZone>(
 where
     Tz::Offset: Copy,
 {
+    let earliest = scan.events.iter().map(|event| event.timestamp).min();
+    let latest = scan.events.iter().map(|event| event.timestamp).max();
+    let events = scan
+        .events
+        .iter()
+        .map(|event| (event, 1))
+        .collect::<Vec<_>>();
+    let mut devices = device_options(scan, settings, local_device_name);
+    compose_usage(
+        request,
+        scan,
+        settings,
+        account,
+        now,
+        timezone,
+        first_weekday,
+        earliest,
+        latest,
+        &events,
+        &mut devices,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_usage<Tz: TimeZone>(
+    request: &DashboardRequest,
+    scan: &ScanResult,
+    settings: &TokenMeterSettings,
+    account: Option<&DashboardAccountState>,
+    now: DateTime<Utc>,
+    timezone: &Tz,
+    first_weekday: Weekday,
+    earliest: Option<DateTime<Utc>>,
+    latest: Option<DateTime<Utc>>,
+    events: &[(&TokenEvent, usize)],
+    devices: &mut Vec<TokenDeviceMetadata>,
+) -> Result<DashboardSnapshot, DashboardError>
+where
+    Tz::Offset: Copy,
+{
     let range = parse_range(&request.range)?;
-    let bucket = parse_bucket(&request.bucket, range)?;
-    let devices = device_options(scan, settings, local_device_name);
+    let interval = range.interval(now, timezone, earliest, latest);
+    let previous_interval = range.previous_interval(now, timezone, earliest, latest);
+    let bucket = display_bucket(
+        parse_bucket(&request.bucket, range)?,
+        interval,
+        timezone,
+        first_weekday,
+    );
     let requested_device = request
         .filters
         .device
         .as_deref()
         .filter(|id| devices.iter().any(|device| device.id == *id));
-    let normalized = aggregation::normalized_filters(
-        &scan.events,
-        request.source,
-        range,
-        request.filters.project.as_deref(),
-        request.filters.model.as_deref(),
-        requested_device,
-        now,
-        timezone,
-    );
+
+    let matches = |event: &TokenEvent| {
+        (request.source == TokenSource::All || event.source == request.source)
+            && requested_device.is_none_or(|id| event.device_id == id)
+    };
+    let current = events
+        .iter()
+        .copied()
+        .filter(|(event, _)| {
+            matches(event) && (range == TimeRangePreset::All || interval.contains(event.timestamp))
+        })
+        .collect::<Vec<_>>();
+    let mut model = request
+        .filters
+        .model
+        .as_deref()
+        .filter(|name| current.iter().any(|(event, _)| event.model == *name));
+    let project = request.filters.project.as_deref().filter(|name| {
+        current.iter().any(|(event, _)| {
+            event.project_path == *name && model.is_none_or(|model| event.model == model)
+        })
+    });
+    model = model.filter(|name| {
+        current.iter().any(|(event, _)| {
+            event.model == *name && project.is_none_or(|project| event.project_path == project)
+        })
+    });
     let filters = DashboardFilters {
-        project: normalized.project,
-        model: normalized.model,
+        project: project.map(str::to_owned),
+        model: model.map(str::to_owned),
         device: requested_device.map(str::to_owned),
     };
-    let filtered = aggregation::filter_range(
-        &scan.events,
-        request.source,
-        range,
-        filters.project.as_deref(),
-        filters.model.as_deref(),
-        filters.device.as_deref(),
-        now,
-        timezone,
-    );
-    let earliest = scan.events.iter().map(|event| event.timestamp).min();
-    let latest = scan.events.iter().map(|event| event.timestamp).max();
-    let interval = range.interval(now, timezone, earliest, latest);
-    let previous_interval = range.previous_interval(now, timezone, earliest, latest);
-    let previous_total = aggregation::total_usage(&aggregation::filter_interval(
-        &scan.events,
-        request.source,
-        previous_interval,
-        filters.project.as_deref(),
-        filters.model.as_deref(),
-        filters.device.as_deref(),
-    ));
-    let total = aggregation::total_usage(&filtered);
-    let session_count = filtered
+    let filtered = current
         .iter()
-        .map(|event| &event.session_id)
-        .collect::<BTreeSet<_>>()
-        .len();
+        .copied()
+        .filter(|(event, _)| {
+            project.is_none_or(|name| event.project_path == name)
+                && model.is_none_or(|name| event.model == name)
+        })
+        .collect::<Vec<_>>();
+    let previous_total = events
+        .iter()
+        .filter(|(event, _)| {
+            previous_interval.contains(event.timestamp)
+                && matches(event)
+                && project.is_none_or(|name| event.project_path == name)
+                && model.is_none_or(|name| event.model == name)
+        })
+        .fold(TokenUsage::ZERO, |total, (event, _)| {
+            total.adding(event.usage)
+        });
+    let total = filtered.iter().fold(TokenUsage::ZERO, |total, (event, _)| {
+        total.adding(event.usage)
+    });
     let buckets = dashboard_buckets(&filtered, range, bucket, interval, timezone, first_weekday);
     let projects = rows(&filtered, |event| &event.project_path, 12);
     let models = rows(&filtered, |event| &event.model, 12);
-    let sessions = rows(&filtered, |event| &event.session_id, 20);
-    let (projects_options, models_options) =
-        filter_options(&scan.events, request.source, range, &filters, now, timezone);
+    let session_count =
+        aggregation::grouped_usage(filtered.iter().copied(), |event| &event.session_id);
+    let sessions = session_count
+        .iter()
+        .take(20)
+        .cloned()
+        .map(DashboardUsageRow::from)
+        .collect();
+    let projects_options = current
+        .iter()
+        .filter(|(event, _)| model.is_none_or(|name| event.model == name))
+        .map(|(event, _)| &event.project_path)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    let models_options = current
+        .iter()
+        .filter(|(event, _)| project.is_none_or(|name| event.project_path == name))
+        .map(|(event, _)| &event.model)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
 
+    let local_device_name = devices
+        .first()
+        .map_or("", |device| device.name.as_str())
+        .to_owned();
     let mut source_statuses = scan.source_statuses.clone();
     source_statuses.sort_by(|left, right| {
         left.source
@@ -245,8 +328,9 @@ where
             bucket: request.bucket.clone(),
             filters,
         },
-        event_count: filtered.len(),
-        session_count,
+        effective_bucket: bucket.label().to_owned(),
+        event_count: filtered.iter().map(|(_, count)| count).sum(),
+        session_count: session_count.len(),
         total,
         previous_total,
         change_percent: change_percent(total.total, previous_total.total),
@@ -259,7 +343,7 @@ where
         filter_options: DashboardFilterOptions {
             projects: projects_options,
             models: models_options,
-            devices,
+            devices: std::mem::take(devices),
         },
         source_statuses,
         sync_status: scan.sync_status.clone(),
@@ -269,7 +353,7 @@ where
             sync_folder_path: settings.sync_folder_path.clone(),
             icloud_sync_folder_path: None,
             local_device_id: settings.local_device_id.clone(),
-            local_device_name: local_device_name.to_owned(),
+            local_device_name,
             codex_home: settings.codex_home.clone(),
             claude_projects_path: settings.claude_projects_path.clone(),
             hermes_database_path: settings.hermes_database_path.clone(),
@@ -278,7 +362,7 @@ where
     })
 }
 
-fn parse_range(raw: &str) -> Result<TimeRangePreset, DashboardError> {
+pub(crate) fn parse_range(raw: &str) -> Result<TimeRangePreset, DashboardError> {
     match raw {
         "30m" => Ok(TimeRangePreset::Last30Minutes),
         "1h" => Ok(TimeRangePreset::Last1Hour),
@@ -299,7 +383,10 @@ fn parse_range(raw: &str) -> Result<TimeRangePreset, DashboardError> {
     }
 }
 
-fn parse_bucket(raw: &str, range: TimeRangePreset) -> Result<BucketInterval, DashboardError> {
+pub(crate) fn parse_bucket(
+    raw: &str,
+    range: TimeRangePreset,
+) -> Result<BucketInterval, DashboardError> {
     match raw {
         "auto" => Ok(match range {
             TimeRangePreset::Last30Minutes | TimeRangePreset::Last1Hour => BucketInterval::Minute,
@@ -327,7 +414,7 @@ fn parse_bucket(raw: &str, range: TimeRangePreset) -> Result<BucketInterval, Das
 }
 
 fn dashboard_buckets<Tz: TimeZone>(
-    events: &[TokenEvent],
+    events: &[(&TokenEvent, usize)],
     range: TimeRangePreset,
     bucket: BucketInterval,
     interval: DateInterval,
@@ -337,7 +424,12 @@ fn dashboard_buckets<Tz: TimeZone>(
 where
     Tz::Offset: Copy,
 {
-    let grouped = aggregation::buckets(events, bucket, timezone, first_weekday);
+    let grouped = aggregation::buckets_for(
+        events.iter().map(|(event, _)| *event),
+        bucket,
+        timezone,
+        first_weekday,
+    );
     let visible = if estimated_bucket_count(bucket, interval, timezone, first_weekday) > 2_000 {
         grouped
     } else {
@@ -364,6 +456,36 @@ where
                 })
         })
         .collect()
+}
+
+pub(crate) fn display_bucket<Tz: TimeZone>(
+    requested: BucketInterval,
+    interval: DateInterval,
+    timezone: &Tz,
+    first_weekday: Weekday,
+) -> BucketInterval
+where
+    Tz::Offset: Copy,
+{
+    let mut candidates = [
+        BucketInterval::Minute,
+        BucketInterval::FiveMinutes,
+        BucketInterval::TenMinutes,
+        BucketInterval::TwentyMinutes,
+        BucketInterval::ThirtyMinutes,
+        BucketInterval::Hour,
+        BucketInterval::Day,
+        BucketInterval::Week,
+        BucketInterval::Month,
+    ]
+    .into_iter()
+    .skip_while(|&bucket| bucket != requested);
+    candidates
+        .find(|&bucket| {
+            estimated_bucket_count(bucket, interval, timezone, first_weekday)
+                <= max_bucket_count(bucket)
+        })
+        .unwrap_or(BucketInterval::Month)
 }
 
 fn estimated_bucket_count<Tz: TimeZone>(
@@ -405,62 +527,18 @@ const fn max_bucket_count(bucket: BucketInterval) -> usize {
 }
 
 fn rows(
-    events: &[TokenEvent],
+    events: &[(&TokenEvent, usize)],
     key: impl Fn(&TokenEvent) -> &str,
     limit: usize,
 ) -> Vec<DashboardUsageRow> {
-    aggregation::grouped(events, key)
+    aggregation::grouped_usage(events.iter().copied(), key)
         .into_iter()
         .take(limit)
         .map(DashboardUsageRow::from)
         .collect()
 }
 
-fn filter_options<Tz: TimeZone>(
-    events: &[TokenEvent],
-    source: TokenSource,
-    range: TimeRangePreset,
-    filters: &DashboardFilters,
-    now: DateTime<Utc>,
-    timezone: &Tz,
-) -> (Vec<String>, Vec<String>)
-where
-    Tz::Offset: Copy,
-{
-    let projects = aggregation::filter_range(
-        events,
-        source,
-        range,
-        None,
-        filters.model.as_deref(),
-        filters.device.as_deref(),
-        now,
-        timezone,
-    )
-    .into_iter()
-    .map(|event| event.project_path)
-    .collect::<BTreeSet<_>>()
-    .into_iter()
-    .collect();
-    let models = aggregation::filter_range(
-        events,
-        source,
-        range,
-        filters.project.as_deref(),
-        None,
-        filters.device.as_deref(),
-        now,
-        timezone,
-    )
-    .into_iter()
-    .map(|event| event.model)
-    .collect::<BTreeSet<_>>()
-    .into_iter()
-    .collect();
-    (projects, models)
-}
-
-fn device_options(
+pub(crate) fn device_options(
     scan: &ScanResult,
     settings: &TokenMeterSettings,
     local_device_name: &str,
@@ -541,6 +619,7 @@ impl From<&CodexRateLimitWindow> for DashboardRateLimitWindow {
 pub struct DashboardSnapshotDto {
     pub generated_at: DateTime<Utc>,
     pub selection: DashboardSelection,
+    pub effective_bucket: String,
     pub event_count: usize,
     pub session_count: usize,
     pub total: WireTokenUsage,
@@ -601,6 +680,7 @@ impl From<DashboardSnapshot> for DashboardSnapshotDto {
         Self {
             generated_at: snapshot.generated_at,
             selection: snapshot.selection,
+            effective_bucket: snapshot.effective_bucket,
             event_count: snapshot.event_count,
             session_count: snapshot.session_count,
             total: snapshot.total.into(),
@@ -869,6 +949,7 @@ mod tests {
                 bucket: "auto".into(),
                 filters: DashboardFilters::default(),
             },
+            effective_bucket: "10m".into(),
             event_count: usize::MAX,
             session_count: usize::MAX,
             total: TokenUsage::new(

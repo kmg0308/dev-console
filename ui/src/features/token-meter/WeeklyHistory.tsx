@@ -95,7 +95,7 @@ export function WeeklyHistory({ samples, error, now }: { samples: WeeklyHistoryS
     {error && <p className="tm-account-error" role="status">{error}</p>}
     <div className="tm-chart-layout tm-history-chart-layout">
       <div className="tm-y-axis" aria-hidden="true">{[100, 75, 50, 25, 0].map((percent) => <span style={{ top: `${100 - percent}%` }} key={percent}>{percent}%</span>)}</div>
-      <div className="tm-chart tm-history-plot" role="img" aria-label={paths.line ? "7 day usage history. Click to inspect a time or drag to zoom. The inspection time can also be entered below." : "No usage history in this range. Choose a wider range or keep TokenMeter open to collect usage."} onPointerDown={(event) => {
+      <div className="tm-chart tm-history-plot" role="img" aria-label={paths.line ? "7 day usage history. Click to inspect a time or drag to zoom. The inspection time can also be entered below." : "No usage history in this range. Choose a wider range or enable background collection under Advanced."} onPointerDown={(event) => {
         if (event.button !== 0) return;
         drag.current = { x: pointerPosition(event), interval };
         setHovered(null);
@@ -106,7 +106,7 @@ export function WeeklyHistory({ samples, error, now }: { samples: WeeklyHistoryS
         else if (event.pointerType === "mouse") setHovered(interval.start + x * (interval.end - interval.start));
       }} onPointerLeave={() => { if (!drag.current) setHovered(null); }} onPointerUp={endDrag} onPointerCancel={() => { drag.current = null; setBrush(null); setHovered(null); }} onLostPointerCapture={() => { drag.current = null; setBrush(null); }}>
         <svg viewBox="0 0 1000 180" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id={`${id}-fill`} x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="var(--tm-accent)" stopOpacity=".16" /><stop offset="1" stopColor="var(--tm-accent)" stopOpacity=".01" /></linearGradient></defs><path d={paths.area} fill={`url(#${id}-fill)`} /><path d={paths.gaps} className="tm-history-gap" vectorEffect="non-scaling-stroke" /><path d={paths.line} className="tm-history-line" vectorEffect="non-scaling-stroke" /></svg>
-        {!paths.line && <span className="tm-history-empty"><strong>No usage history in this range</strong><span>Choose a wider range or keep TokenMeter open to collect usage.</span></span>}
+        {!paths.line && <span className="tm-history-empty"><strong>No usage history in this range</strong><span>Choose a wider range or enable background collection under Advanced.</span></span>}
         {sample && <span className="tm-history-guide" aria-hidden="true" style={{ left: `${position(guideAt)}%` }} />}
         {sample && <i className="tm-history-marker" aria-hidden="true" style={{ left: `${position(guideAt)}%`, top: `${(2 + (100 - sample.usedPercent) * 1.76) / 180 * 100}%` }} />}
         {brush && <span className="tm-history-brush" aria-hidden="true" style={{ left: `${Math.min(...brush) * 100}%`, width: `${Math.abs(brush[1] - brush[0]) * 100}%` }} />}

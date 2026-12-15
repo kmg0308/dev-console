@@ -16,6 +16,7 @@ pub mod scanner;
 pub mod settings;
 pub mod sync;
 pub mod sync_store;
+pub mod usage_index;
 
 pub const CACHE_PARSER_VERSION: i64 = 5;
 pub const SYNC_SCHEMA_VERSION: u32 = 2;

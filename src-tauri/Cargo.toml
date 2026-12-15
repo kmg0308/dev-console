@@ -8,6 +8,7 @@ tauri-build.workspace = true
 
 [dependencies]
 chrono = { workspace = true, optional = true }
+dirs = { version = "6", optional = true }
 libc = { workspace = true, optional = true }
 runtime-atlas-core = { path = "../crates/runtime-atlas-core", optional = true }
 serde.workspace = true
@@ -45,4 +46,4 @@ zip = { version = "4", default-features = false }
 [features]
 default = []
 runtime-atlas = ["dep:chrono", "dep:libc", "dep:runtime-atlas-core", "dep:sys-locale", "dep:uuid"]
-token-meter = ["dep:chrono", "dep:token-meter-core", "dep:uuid"]
+token-meter = ["dep:chrono", "dep:dirs", "dep:token-meter-core", "dep:uuid"]

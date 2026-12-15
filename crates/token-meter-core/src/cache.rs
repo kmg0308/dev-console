@@ -188,7 +188,7 @@ pub struct HermesCheckpointUpdate {
 }
 
 pub struct TokenEventCache {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
 
 impl TokenEventCache {
@@ -200,6 +200,7 @@ impl TokenEventCache {
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
             )?;
             connection.busy_timeout(std::time::Duration::from_secs(5))?;
+            connection.pragma_update(None, "recursive_triggers", true)?;
             if schema_state(&connection)? != SchemaState::Current
                 || !has_all_required_indexes(&connection)?
             {
@@ -218,6 +219,7 @@ impl TokenEventCache {
                     | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
             )?;
             connection.busy_timeout(std::time::Duration::from_secs(5))?;
+            connection.pragma_update(None, "recursive_triggers", true)?;
             create_schema(&mut connection)?;
             Ok(Self { connection })
         }
@@ -507,13 +509,15 @@ impl TokenEventCache {
             .map(|index| format!("(?{index})"))
             .collect::<Vec<_>>()
             .join(", ");
-        let cutoff = paths.len() + 1;
+        let cutoff = event_after
+            .map(|_| format!("AND event.timestamp >= ?{}", paths.len() + 1))
+            .unwrap_or_default();
         let sql = format!(
             "WITH current(origin_path) AS (VALUES {values})
              SELECT event_json FROM event_records AS event
              WHERE event.origin_kind = 'sync_ledger'
                AND event.origin_path IN (SELECT origin_path FROM current)
-               AND (?{cutoff} IS NULL OR event.timestamp >= ?{cutoff})
+               {cutoff}
                AND event.origin_path = (
                     SELECT MIN(first.origin_path)
                     FROM event_records AS first INDEXED BY idx_event_records_identity
@@ -529,7 +533,7 @@ impl TokenEventCache {
             .cloned()
             .map(rusqlite::types::Value::Text)
             .collect::<Vec<_>>();
-        parameters.push(event_after.map(unix_timestamp).into());
+        parameters.extend(event_after.map(|value| unix_timestamp(value).into()));
         let mut statement = self.connection.prepare(&sql)?;
         let rows =
             statement.query_map(params_from_iter(parameters), |row| row.get::<_, Vec<u8>>(0))?;
@@ -681,22 +685,24 @@ impl TokenEventCache {
         &self,
         modified_after: Option<DateTime<Utc>>,
     ) -> Result<Vec<TokenEvent>, CacheError> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare(&format!(
             "SELECT event_json, device_id, event_id, priority
              FROM event_records
              WHERE origin_kind IN ('local_log', 'hermes_database')
-               AND (?1 IS NULL OR timestamp >= ?1)
-             ORDER BY timestamp, event_id, priority",
+               {} ORDER BY timestamp, event_id, priority",
+            cutoff_clause(modified_after, "AND timestamp >= ?1"),
+        ))?;
+        let rows = statement.query_map(
+            params_from_iter(modified_after.map(unix_timestamp)),
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
         )?;
-        let timestamp = modified_after.map(unix_timestamp);
-        let rows = statement.query_map([timestamp], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
         let mut by_key = std::collections::BTreeMap::new();
         for row in rows {
             let (json, device_id, event_id, priority) = row?;
@@ -727,20 +733,54 @@ impl TokenEventCache {
         &self,
         modified_after: Option<DateTime<Utc>>,
     ) -> Result<Vec<(String, TokenSource)>, CacheError> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare(&format!(
             "SELECT DISTINCT origin_path, source
              FROM event_records
-             WHERE origin_kind = 'local_log' AND (?1 IS NULL OR timestamp >= ?1)
+             WHERE origin_kind = 'local_log' {}
              ORDER BY origin_path",
+            cutoff_clause(modified_after, "AND timestamp >= ?1"),
+        ))?;
+        let rows = statement.query_map(
+            params_from_iter(modified_after.map(unix_timestamp)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
-        let rows = statement.query_map([modified_after.map(unix_timestamp)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
         Ok(rows
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .filter_map(|(path, source)| parse_source(&source).map(|source| (path, source)))
             .collect())
+    }
+
+    pub fn last_account_usage(&self) -> Result<Option<CodexAccountUsage>, CacheError> {
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'account_status')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let json = self
+            .connection
+            .query_row("SELECT usage FROM account_status WHERE id = 1", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()?;
+        Ok(json
+            .map(|value| serde_json::from_slice(&value))
+            .transpose()?)
+    }
+
+    pub fn record_account_usage(&self, usage: &CodexAccountUsage) -> Result<(), CacheError> {
+        self.connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS account_status (id INTEGER PRIMARY KEY CHECK (id = 1), usage BLOB NOT NULL)",
+        )?;
+        self.record_weekly_usage(usage)?;
+        self.connection.execute(
+            "INSERT OR REPLACE INTO account_status VALUES (1, ?1)",
+            [serde_json::to_vec(usage)?],
+        )?;
+        Ok(())
     }
 
     pub fn record_weekly_usage(&self, usage: &CodexAccountUsage) -> Result<(), CacheError> {
@@ -1089,6 +1129,10 @@ fn parse_source(source: &str) -> Option<TokenSource> {
         "claude" => Some(TokenSource::Claude),
         _ => None,
     }
+}
+
+fn cutoff_clause(cutoff: Option<DateTime<Utc>>, clause: &str) -> &str {
+    cutoff.map_or("", |_| clause)
 }
 
 fn unix_timestamp(date: DateTime<Utc>) -> f64 {

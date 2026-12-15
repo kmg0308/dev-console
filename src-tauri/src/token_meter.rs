@@ -4,10 +4,9 @@ use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    thread,
     time::Duration,
 };
 
@@ -22,14 +21,17 @@ use token_meter_core::{
     cleanup_archive::{cleanup_source_snapshot, create_cleanup_archive, remove_cleanup_sources},
     dashboard::{
         DashboardAccount, DashboardAccountState, DashboardRequest, DashboardSettings,
-        DashboardSnapshotDto, compose_dashboard, dashboard_event_window_start,
+        DashboardSnapshotDto, compose_dashboard,
     },
     models::{ScanResult, SyncFolderStatus, TokenDeviceMetadata},
     scanner::{ScannerRoots, TokenLogScanner},
     settings::TokenMeterSettings,
     sync_store::{TokenSyncStore, merge_local_and_sync},
+    usage_index,
 };
 use uuid::Uuid;
+
+pub(crate) mod background;
 
 pub struct TokenMeterState {
     operation: Mutex<()>,
@@ -46,8 +48,6 @@ pub struct TokenMeterState {
 }
 
 struct DashboardData {
-    scan: Option<ScanResult>,
-    loaded_after: Option<chrono::DateTime<Utc>>,
     account: DashboardAccountState,
     account_generation: u64,
     account_query_in_flight: bool,
@@ -107,7 +107,6 @@ pub fn initialize<R: Runtime>(app: &AppHandle<R>) -> Result<TokenMeterState, Str
         .local_data_dir()
         .map_err(|error| error.to_string())?;
     let isolated_data_dir = updater_qa_data_directory(identifier)?;
-    let is_updater_qa = isolated_data_dir.is_some();
     if isolated_data_dir
         .as_ref()
         .is_some_and(|path| crate::platform_paths_equal(path, &local_data_dir.join("TokenMeter")))
@@ -117,37 +116,8 @@ pub fn initialize<R: Runtime>(app: &AppHandle<R>) -> Result<TokenMeterState, Str
     let data_dir = isolated_data_dir
         .clone()
         .unwrap_or_else(|| local_data_dir.join("TokenMeter"));
-    let state = TokenMeterState {
-        operation: Mutex::new(()),
-        scan_generation: AtomicU64::new(0),
-        dashboard_data: Arc::new(Mutex::new(DashboardData {
-            scan: None,
-            loaded_after: None,
-            account: DashboardAccountState::Updating(None),
-            account_generation: 0,
-            account_query_in_flight: false,
-            history_error: None,
-        })),
-        cleanup_plan: Mutex::new(None),
-        data_dir,
-        source_isolation_root: isolated_data_dir.map(|path| path.join("sources")),
-        #[cfg(target_os = "macos")]
-        legacy_preferences: (!crate::is_token_meter_updater_qa(identifier)).then(|| {
-            home_dir.join(format!(
-                "Library/Preferences/{}.plist",
-                crate::TOKEN_METER_IDENTIFIER
-            ))
-        }),
-        #[cfg(not(target_os = "macos"))]
-        legacy_preferences: None,
-        codex_home_env: std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute() && !is_updater_qa),
-        account_executable: None,
-        home_dir,
-        local_device_name: local_device_name(),
-    };
-    state.with_lock(|state| state.load_settings().map(|_| ()))?;
+    let state = TokenMeterState::new(home_dir, data_dir, isolated_data_dir);
+    state.load_settings()?;
     Ok(state)
 }
 
@@ -181,12 +151,29 @@ fn isolated_data_directory(
 pub fn token_meter_dashboard(
     state: State<'_, TokenMeterState>,
     request: DashboardRequest,
-    refresh: bool,
 ) -> Result<DashboardSnapshotDto, String> {
-    state.with_lock(|state| {
-        let scan_epoch = state.scan_epoch();
-        state.dashboard(&request, refresh, scan_epoch)
-    })
+    state.dashboard(&request)
+}
+
+#[tauri::command(async)]
+pub fn token_meter_collect_usage(state: State<'_, TokenMeterState>) -> Result<bool, String> {
+    state.collect_usage()
+}
+
+#[tauri::command]
+pub fn token_meter_background_enabled(state: State<'_, TokenMeterState>) -> Option<bool> {
+    state
+        .background_available()
+        .then(|| state.background_enabled())
+}
+
+#[tauri::command(async)]
+pub fn token_meter_set_background(
+    state: State<'_, TokenMeterState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    state.set_background(enabled)?;
+    Ok(enabled)
 }
 
 #[tauri::command]
@@ -208,8 +195,7 @@ pub fn token_meter_rebuild_cache(
     state.cancel_scan();
     state.with_lock(|state| {
         let settings = state.load_settings()?;
-        let event_count =
-            state.refresh_dashboard_data(&settings, true, None, None, true, || false)?;
+        let event_count = state.refresh_dashboard_data(&settings, true, true, || false)?;
         Ok(RebuildCacheResult { event_count })
     })
 }
@@ -298,18 +284,57 @@ pub fn token_meter_cleanup_apply(
 }
 
 impl TokenMeterState {
+    fn new(home_dir: PathBuf, data_dir: PathBuf, isolated_data_dir: Option<PathBuf>) -> Self {
+        let is_isolated = isolated_data_dir.is_some();
+        Self {
+            operation: Mutex::new(()),
+            scan_generation: AtomicU64::new(0),
+            dashboard_data: Arc::new(Mutex::new(DashboardData {
+                account: DashboardAccountState::Updating(None),
+                account_generation: 0,
+                account_query_in_flight: false,
+                history_error: None,
+            })),
+            cleanup_plan: Mutex::new(None),
+            data_dir,
+            source_isolation_root: isolated_data_dir.map(|path| path.join("sources")),
+            #[cfg(target_os = "macos")]
+            legacy_preferences: (!is_isolated).then(|| {
+                home_dir.join(format!(
+                    "Library/Preferences/{}.plist",
+                    crate::TOKEN_METER_IDENTIFIER
+                ))
+            }),
+            #[cfg(not(target_os = "macos"))]
+            legacy_preferences: None,
+            codex_home_env: std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && !is_isolated),
+            account_executable: None,
+            home_dir,
+            local_device_name: local_device_name(),
+        }
+    }
+
     fn with_lock<T>(
         &self,
         operation: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let _guard = self.lock()?;
+        let _guard = self.operation.lock().map_err(string_error)?;
+        let shared = self.lock_file("collector.lock")?;
+        shared.lock().map_err(string_error)?;
         operation(self)
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, ()>, String> {
-        self.operation
-            .lock()
-            .map_err(|_| "TokenMeter operation lock is poisoned".to_owned())
+    fn lock_file(&self, name: &str) -> Result<fs::File, String> {
+        fs::create_dir_all(&self.data_dir).map_err(string_error)?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.data_dir.join(name))
+            .map_err(string_error)
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -346,126 +371,119 @@ impl TokenMeterState {
         operation(&mut settings)
     }
 
-    fn dashboard(
-        &self,
-        request: &DashboardRequest,
-        refresh: bool,
-        scan_epoch: u64,
-    ) -> Result<DashboardSnapshotDto, String> {
+    fn dashboard(&self, request: &DashboardRequest) -> Result<DashboardSnapshotDto, String> {
         let settings = self.load_settings()?;
         let now = Utc::now();
-        let required_after =
-            dashboard_event_window_start(request, now, &Local).map_err(string_error)?;
-        let (missing, covers_window) = {
-            let data = self
-                .dashboard_data
-                .lock()
-                .map_err(|_| "TokenMeter dashboard cache lock is poisoned".to_owned())?;
-            (
-                data.scan.is_none(),
-                data.scan.is_some() && window_covers(data.loaded_after, required_after),
-            )
-        };
-        let mut source_scanned = false;
-        if missing && !refresh {
-            let scan = self.cached_scan(&settings, required_after)?;
-            let mut data = self
-                .dashboard_data
-                .lock()
-                .map_err(|_| "TokenMeter dashboard cache lock is poisoned".to_owned())?;
-            data.scan = Some(scan);
-            data.loaded_after = required_after;
-        } else if !covers_window {
-            self.refresh_dashboard_data(
-                &settings,
-                false,
-                required_after,
-                required_after,
-                true,
-                || !self.scan_is_current(scan_epoch),
-            )?;
-            source_scanned = true;
-        }
-        if refresh && !source_scanned {
-            let loaded_after = self
-                .dashboard_data
-                .lock()
-                .map_err(|_| "TokenMeter dashboard cache lock is poisoned".to_owned())?
-                .loaded_after;
-            self.refresh_dashboard_data(
-                &settings,
-                false,
-                Some(now - ChronoDuration::hours(48)),
-                loaded_after,
-                true,
-                || !self.scan_is_current(scan_epoch),
-            )?;
-        }
-        let data = self
-            .dashboard_data
-            .lock()
-            .map_err(|_| "TokenMeter dashboard cache lock is poisoned".to_owned())?;
-        let mut dashboard = compose_dashboard(
+        let first_weekday = current_first_weekday()?;
+        let published = usage_index::read(
+            &self.cache_path(),
             request,
-            data.scan.as_ref().expect("dashboard data was refreshed"),
             &settings,
             &self.local_device_name,
-            Some(&data.account),
             now,
             &Local,
-            current_first_weekday()?,
+            first_weekday,
         )
         .map_err(string_error)?;
+        let mut dashboard = match published {
+            Some(value) => value,
+            None => compose_dashboard(
+                request,
+                &ScanResult::default(),
+                &settings,
+                &self.local_device_name,
+                None,
+                now,
+                &Local,
+                first_weekday,
+            )
+            .map_err(string_error)?,
+        };
         dashboard.settings.icloud_sync_folder_path = self.icloud_sync_folder_path();
-        drop(data);
-        let account = self.account_snapshot()?;
-        let mut snapshot = DashboardSnapshotDto::from(dashboard);
-        snapshot.codex_account = Some(account.codex_account);
-        snapshot.weekly_history = account.weekly_history;
-        snapshot.history_error = account.history_error;
-        Ok(snapshot)
+        Ok(dashboard.into())
+    }
+
+    fn collect_usage_if_due(&self) -> Result<(), String> {
+        let last_scan = usage_index::last_scan(&self.cache_path()).map_err(string_error)?;
+        if last_scan.is_none_or(|time| Utc::now() - time >= ChronoDuration::minutes(5)) {
+            self.collect_usage()?;
+        }
+        Ok(())
+    }
+
+    fn collect_usage(&self) -> Result<bool, String> {
+        let _guard = match self.operation.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(error) => return Err(string_error(error)),
+        };
+        let shared = self.lock_file("collector.lock")?;
+        match shared.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(error) => return Err(string_error(error)),
+        }
+        let epoch = self.scan_epoch();
+        let settings = self.load_settings()?;
+        self.refresh_dashboard_data(&settings, false, true, || !self.scan_is_current(epoch))?;
+        Ok(true)
     }
 
     fn refresh_dashboard_data(
         &self,
         settings: &TokenMeterSettings,
         rebuild_cache: bool,
-        modified_after: Option<chrono::DateTime<Utc>>,
-        event_after: Option<chrono::DateTime<Utc>>,
         synchronize_sync: bool,
         is_cancelled: impl Fn() -> bool,
     ) -> Result<usize, String> {
-        let scan = self.scan(
+        let cache = TokenEventCache::open_or_create(&self.cache_path()).map_err(string_error)?;
+        usage_index::prepare(&cache).map_err(string_error)?;
+        let previous = usage_index::published_status(&cache).map_err(string_error)?;
+        let sync_exists = settings.sync_folder_path.as_deref().is_some_and(|path| {
+            invalid_sync_folder_status(path).is_none() && Path::new(path).is_dir()
+        });
+        let base = previous
+            .as_ref()
+            .filter(|status| status.sync_status.exists == sync_exists)
+            .filter(|_| !rebuild_cache)
+            .map(|status| {
+                usage_index::start_of_day(
+                    status.scanned_at.min(Utc::now()) - ChronoDuration::hours(1),
+                )
+            });
+        let mut scan = self.scan(
             settings,
             rebuild_cache,
-            modified_after,
-            event_after,
+            base,
+            base,
             synchronize_sync,
             &is_cancelled,
         )?;
-        if is_cancelled() {
-            return Err(DASHBOARD_REFRESH_CANCELLED.to_owned());
+        let changed_days = usage_index::dirty_days(&cache).map_err(string_error)?;
+        if let Some(base) = base {
+            // An older append or deletion can invalidate a partition outside the recent scan window.
+            if let Some(&earliest) = changed_days.first()
+                && earliest < base
+            {
+                scan.events = self.cached_scan(settings, Some(earliest))?.events;
+            }
+            if changed_days.is_empty() {
+                let count = scan.events.len();
+                usage_index::publish_status(&cache, scan).map_err(string_error)?;
+                return Ok(count);
+            }
         }
-        let event_count = scan.events.len();
-        let mut data = self
-            .dashboard_data
-            .lock()
-            .map_err(|_| "TokenMeter dashboard cache lock is poisoned".to_owned())?;
-        data.scan = Some(scan);
-        data.loaded_after = event_after;
-        drop(data);
-        let Some(generation) = self.begin_account_refresh()? else {
-            return Ok(event_count);
-        };
-
-        let executable = self.account_executable(settings).map(OsStr::to_os_string);
-        let dashboard_data = Arc::clone(&self.dashboard_data);
-        let cache_path = self.cache_path();
-        thread::spawn(move || {
-            let account = fetch_account(executable.as_deref());
-            update_account_if_current(&dashboard_data, generation, account, &cache_path);
-        });
-        Ok(event_count)
+        let count = scan.events.len();
+        usage_index::publish(&cache, scan, base.map(|_| &changed_days), &is_cancelled).map_err(
+            |error| {
+                if is_cancelled() {
+                    DASHBOARD_REFRESH_CANCELLED.into()
+                } else {
+                    string_error(error)
+                }
+            },
+        )?;
+        Ok(count)
     }
 
     fn begin_account_refresh(&self) -> Result<Option<u64>, String> {
@@ -496,9 +514,62 @@ impl TokenMeterState {
     }
 
     fn refresh_account(&self) -> Result<AccountSnapshot, String> {
+        self.sample_account(false)?;
+        self.account_snapshot()
+    }
+
+    fn sample_account(&self, background: bool) -> Result<(), String> {
+        if self.source_isolation_root.is_some() {
+            self.begin_account_refresh()?;
+            return Ok(());
+        }
+        let lock = self.lock_file("account.lock")?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(error) => return Err(string_error(error)),
+        }
+        let retry_path = self.data_dir.join("account-retry");
+        let previous_retry = fs::read_to_string(&retry_path)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_default();
+        if background
+            && fs::metadata(&retry_path)
+                .and_then(|file| file.modified())
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age < Duration::from_secs(previous_retry))
+        {
+            return Ok(());
+        }
         let settings = self.load_settings()?;
+        let cached = TokenEventCache::open_or_create(&self.cache_path())
+            .ok()
+            .and_then(|cache| cache.last_account_usage().ok().flatten());
+        let now = Utc::now();
+        let idle = background
+            && usage_index::last_event(&self.cache_path())
+                .ok()
+                .flatten()
+                .is_none_or(|time| now - time >= ChronoDuration::minutes(10));
+        if let Some(usage) = cached
+            && usage.fetched_at <= now
+            && now.timestamp().div_euclid(60) - usage.fetched_at.timestamp().div_euclid(60)
+                < if idle { 2 } else { 1 }
+        {
+            self.dashboard_data.lock().map_err(string_error)?.account =
+                DashboardAccountState::Available(usage);
+            return Ok(());
+        }
         if let Some(generation) = self.begin_account_refresh()? {
             let account = fetch_account(self.account_executable(&settings));
+            if matches!(account, DashboardAccountState::Available(_)) {
+                let _ = fs::remove_file(&retry_path);
+            } else {
+                let delay = previous_retry.saturating_mul(2).clamp(120, 960);
+                let _ = fs::write(retry_path, delay.to_string());
+            }
             update_account_if_current(
                 &self.dashboard_data,
                 generation,
@@ -506,7 +577,7 @@ impl TokenMeterState {
                 &self.cache_path(),
             );
         }
-        self.account_snapshot()
+        Ok(())
     }
 
     fn account_snapshot(&self) -> Result<AccountSnapshot, String> {
@@ -514,10 +585,22 @@ impl TokenMeterState {
             .dashboard_data
             .lock()
             .map_err(|_| "TokenMeter dashboard cache lock is poisoned".to_owned())?;
-        let codex_account = DashboardAccount::from(&data.account);
+        let account = data.account.clone();
         let mut history_error = data.history_error.clone();
         drop(data);
-        let weekly_history = TokenEventCache::open_or_create(&self.cache_path())
+        let cache = TokenEventCache::open_or_create(&self.cache_path());
+        let codex_account = if matches!(account, DashboardAccountState::Updating(None))
+            && self.source_isolation_root.is_none()
+            && let Some(usage) = cache
+                .as_ref()
+                .ok()
+                .and_then(|db| db.last_account_usage().ok().flatten())
+        {
+            DashboardAccount::from(&DashboardAccountState::Available(usage))
+        } else {
+            DashboardAccount::from(&account)
+        };
+        let weekly_history = cache
             .and_then(|cache| cache.weekly_usage_history(Utc::now() - ChronoDuration::days(7)))
             .unwrap_or_else(|_| {
                 history_error = Some("Could not load usage history.".to_owned());
@@ -535,8 +618,11 @@ impl TokenMeterState {
             .dashboard_data
             .lock()
             .map_err(|_| "TokenMeter dashboard cache lock is poisoned".to_owned())?;
-        data.scan = None;
-        data.loaded_after = None;
+        if self.cache_path().exists() {
+            let cache =
+                TokenEventCache::open_or_create(&self.cache_path()).map_err(string_error)?;
+            usage_index::invalidate(&cache).map_err(string_error)?;
+        }
         data.account_generation = data.account_generation.wrapping_add(1);
         data.account_query_in_flight = false;
         Ok(())
@@ -763,13 +849,7 @@ impl TokenMeterState {
             .map_err(string_error)?;
         let result = remove_cleanup_sources(&codex_home, &destination, &evidence, &authorization)
             .map_err(string_error)?;
-        let scan = self.scan(&settings, false, None, None, true, || false)?;
-        let mut data = self
-            .dashboard_data
-            .lock()
-            .map_err(|_| "TokenMeter dashboard cache lock is poisoned".to_owned())?;
-        data.scan = Some(scan);
-        data.loaded_after = None;
+        self.refresh_dashboard_data(&settings, false, true, || false)?;
         Ok(CleanupApplyResult {
             archived_count: result.archived_file_count,
         })
@@ -922,11 +1002,9 @@ fn update_account_if_current(
         return false;
     }
     data.account_query_in_flight = false;
-    if let DashboardAccountState::Available(usage) = &account
-        && usage.seven_day_window.is_some()
-    {
+    if let DashboardAccountState::Available(usage) = &account {
         data.history_error = TokenEventCache::open_or_create(cache_path)
-            .and_then(|cache| cache.record_weekly_usage(usage))
+            .and_then(|cache| cache.record_account_usage(usage))
             .err()
             .map(|_| "Could not save usage history.".to_owned());
     }
@@ -1072,17 +1150,6 @@ fn cleanup_archive_path(codex_home: &Path, retention_days: u32) -> PathBuf {
         Utc::now().format("%Y%m%d-%H%M%S"),
         Uuid::new_v4()
     ))
-}
-
-fn window_covers(
-    loaded_after: Option<chrono::DateTime<Utc>>,
-    required_after: Option<chrono::DateTime<Utc>>,
-) -> bool {
-    match (loaded_after, required_after) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(loaded), Some(required)) => loaded <= required,
-    }
 }
 
 fn devices(events: &[token_meter_core::models::TokenEvent]) -> Vec<TokenDeviceMetadata> {
@@ -1283,8 +1350,6 @@ mod tests {
             operation: Mutex::new(()),
             scan_generation: AtomicU64::new(0),
             dashboard_data: Arc::new(Mutex::new(DashboardData {
-                scan: None,
-                loaded_after: None,
                 account: DashboardAccountState::Updating(None),
                 account_generation: 0,
                 account_query_in_flight: false,
@@ -1332,10 +1397,8 @@ mod tests {
         let settings = state.load_settings().unwrap();
         assert_eq!(
             state
-                .scan(&settings, false, None, None, true, || false)
-                .unwrap()
-                .events
-                .len(),
+                .refresh_dashboard_data(&settings, false, true, || false)
+                .unwrap(),
             1
         );
         write_codex_session(&sessions.join("new.jsonl"), "2026-01-02T00:00:00.000Z", 20);
@@ -1346,14 +1409,9 @@ mod tests {
             filters: DashboardFilters::default(),
         };
 
-        assert_eq!(
-            state
-                .dashboard(&request, false, state.scan_epoch())
-                .unwrap()
-                .event_count,
-            1
-        );
-        let refreshed = state.dashboard(&request, true, state.scan_epoch()).unwrap();
+        assert_eq!(state.dashboard(&request).unwrap().event_count, 1);
+        state.collect_usage().unwrap();
+        let refreshed = state.dashboard(&request).unwrap();
         assert_eq!(refreshed.event_count, 2);
     }
 
@@ -1382,9 +1440,7 @@ mod tests {
             filters: DashboardFilters::default(),
         };
 
-        let dashboard = state
-            .dashboard(&request, false, state.scan_epoch())
-            .unwrap();
+        let dashboard = state.dashboard(&request).unwrap();
 
         assert_eq!(dashboard.event_count, 0);
         let cache = TokenEventCache::open_or_create(&state.cache_path()).unwrap();
@@ -1397,13 +1453,8 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(
-            state
-                .dashboard(&request, true, state.scan_epoch())
-                .unwrap()
-                .event_count,
-            1
-        );
+        state.collect_usage().unwrap();
+        assert_eq!(state.dashboard(&request).unwrap().event_count, 1);
     }
 
     #[test]
@@ -1465,18 +1516,51 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn expanding_to_all_scans_old_uncached_files() {
+    fn background_invocation_samples_weekly_usage_without_a_window() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut collector = state(directory.path());
+        let executable = directory.path().join("codex-fixture");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+read -r initialize
+printf '%s
+' '{"id":1,"result":{"userAgent":"fixture"}}'
+read -r initialized
+read -r limits
+printf '%s
+' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":22,"windowDurationMins":10080,"resetsAt":1800000000}}}}'
+"#,
+        ).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        collector.account_executable = Some(executable.into_os_string());
+
+        background::collect_enabled(&collector).unwrap();
+        assert!(!collector.cache_path().exists());
+
+        fs::create_dir_all(&collector.data_dir).unwrap();
+        fs::write(collector.data_dir.join("background-enabled"), []).unwrap();
+        background::collect_enabled(&collector).unwrap();
+        background::collect_enabled(&collector).unwrap();
+
+        let app = state(directory.path());
+        let snapshot = app.account_snapshot().unwrap();
+        assert_eq!(snapshot.weekly_history.len(), 1);
+        assert_eq!(snapshot.weekly_history[0].used_percent, 22);
+        assert_eq!(snapshot.codex_account.status, "available");
+        assert!(usage_index::last_scan(&app.cache_path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn all_reads_published_history_without_scanning() {
         use token_meter_core::{dashboard::DashboardFilters, models::TokenSource};
 
         let directory = tempfile::tempdir().unwrap();
         let state = state(directory.path());
-        let loaded_after = Utc::now() - ChronoDuration::hours(16);
-        {
-            let mut data = state.dashboard_data.lock().unwrap();
-            data.scan = Some(ScanResult::default());
-            data.loaded_after = Some(loaded_after);
-        }
         let session = state.home_dir.join(".codex/sessions/old.jsonl");
         write_codex_session(&session, "2025-01-01T00:00:00.000Z", 10);
         let old = SystemTime::now() - Duration::from_secs(60 * 60 * 24 * 30);
@@ -1493,43 +1577,30 @@ mod tests {
             filters: DashboardFilters::default(),
         };
 
-        let dashboard = state
-            .dashboard(&request, false, state.scan_epoch())
-            .unwrap();
+        let dashboard = state.dashboard(&request).unwrap();
 
-        assert_eq!(dashboard.event_count, 1);
-        assert_eq!(state.dashboard_data.lock().unwrap().loaded_after, None);
+        assert_eq!(dashboard.event_count, 0);
+
+        state.collect_usage().unwrap();
+        assert_eq!(state.dashboard(&request).unwrap().event_count, 1);
     }
 
     #[test]
     fn cancelled_refresh_preserves_the_previous_dashboard() {
         let directory = tempfile::tempdir().unwrap();
         let state = state(directory.path());
-        let loaded_after = Utc::now() - ChronoDuration::hours(16);
-        {
-            let mut data = state.dashboard_data.lock().unwrap();
-            data.scan = Some(ScanResult::default());
-            data.loaded_after = Some(loaded_after);
-        }
-        let scan_epoch = state.scan_epoch();
-        state.cancel_scan();
         let settings = state.load_settings().unwrap();
-
+        state.collect_usage().unwrap();
+        let cache = TokenEventCache::open_or_create(&state.cache_path()).unwrap();
+        let before = usage_index::published_status(&cache).unwrap().unwrap();
         let error = state
-            .refresh_dashboard_data(
-                &settings,
-                false,
-                Some(Utc::now() - ChronoDuration::hours(48)),
-                Some(loaded_after),
-                true,
-                || !state.scan_is_current(scan_epoch),
-            )
+            .refresh_dashboard_data(&settings, false, true, || true)
             .unwrap_err();
-
         assert_eq!(error, DASHBOARD_REFRESH_CANCELLED);
-        let data = state.dashboard_data.lock().unwrap();
-        assert!(data.scan.is_some());
-        assert_eq!(data.loaded_after, Some(loaded_after));
+        assert_eq!(
+            usage_index::published_status(&cache).unwrap().unwrap(),
+            before
+        );
     }
 
     #[test]
@@ -1581,18 +1652,10 @@ mod tests {
             "updating"
         );
         state
-            .refresh_dashboard_data(
-                &state.load_settings().unwrap(),
-                false,
-                None,
-                None,
-                true,
-                || false,
-            )
+            .refresh_dashboard_data(&state.load_settings().unwrap(), false, true, || false)
             .unwrap();
         {
             let data = state.dashboard_data.lock().unwrap();
-            assert!(data.scan.is_some());
             assert_eq!(data.account_generation, generation);
             assert!(data.account_query_in_flight);
         }
@@ -1652,21 +1715,13 @@ mod tests {
         assert_eq!(snapshot.weekly_history[0].fetched_at, usage.fetched_at);
         assert_eq!(snapshot.weekly_history[0].used_percent, 42);
         assert!(snapshot.history_error.is_none());
-        assert!(state.dashboard_data.lock().unwrap().scan.is_none());
         let restarted = self::state(directory.path());
         assert_eq!(
             restarted.account_snapshot().unwrap().weekly_history,
             snapshot.weekly_history
         );
         state
-            .refresh_dashboard_data(
-                &state.load_settings().unwrap(),
-                true,
-                None,
-                None,
-                true,
-                || false,
-            )
+            .refresh_dashboard_data(&state.load_settings().unwrap(), true, true, || false)
             .unwrap();
         assert_eq!(
             state.account_snapshot().unwrap().weekly_history,
@@ -1767,54 +1822,9 @@ mod tests {
                 .contains("updater QA")
         );
         assert!(snapshot.weekly_history.is_empty());
-        assert!(state.dashboard_data.lock().unwrap().scan.is_none());
     }
 
     #[cfg(unix)]
-    #[test]
-    fn refresh_returns_while_slow_account_worker_is_running() {
-        use std::{os::unix::fs::PermissionsExt, time::Instant};
-
-        let directory = tempfile::tempdir().unwrap();
-        let executable = directory.path().join("slow-codex");
-        fs::write(&executable, "#!/bin/sh\nsleep 2\n").unwrap();
-        let mut permissions = fs::metadata(&executable).unwrap().permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&executable, permissions).unwrap();
-        let mut state = state(directory.path());
-        state.account_executable = Some(executable.into_os_string());
-        let settings = state.load_settings().unwrap();
-
-        let started = Instant::now();
-        state
-            .refresh_dashboard_data(&settings, false, None, None, true, || false)
-            .unwrap();
-
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(matches!(
-            &state.dashboard_data.lock().unwrap().account,
-            DashboardAccountState::Updating(None)
-        ));
-        let generation = state.dashboard_data.lock().unwrap().account_generation;
-        assert_eq!(
-            state.refresh_account().unwrap().codex_account.status,
-            "updating"
-        );
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(
-            state.dashboard_data.lock().unwrap().account_generation,
-            generation
-        );
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while matches!(
-            &state.dashboard_data.lock().unwrap().account,
-            DashboardAccountState::Updating(_)
-        ) {
-            assert!(Instant::now() < deadline, "account worker did not finish");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     #[test]
     fn blank_source_paths_use_the_verified_home_defaults() {
         let directory = tempfile::tempdir().unwrap();
@@ -1990,9 +2000,7 @@ mod tests {
         }))
         .unwrap();
 
-        let dashboard = state
-            .with_lock(|state| state.dashboard(&request, false, state.scan_epoch()))
-            .unwrap();
+        let dashboard = state.with_lock(|state| state.dashboard(&request)).unwrap();
 
         assert_eq!(dashboard.total.total, "0");
         assert_eq!(
