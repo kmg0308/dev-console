@@ -598,6 +598,7 @@ name = "dev-console-desktop"
 version = "0.3.0"
 dependencies = [
  "chrono",
+ "dirs",
  "flate2",
  "infer",
  "libc",

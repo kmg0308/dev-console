@@ -205,6 +205,15 @@ fn main() {
         println!("{identifier}\n{}", data_directory.display());
         return;
     }
+    #[cfg(feature = "token-meter")]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(token_meter::background::COLLECT_ONCE))
+    {
+        if let Err(error) = token_meter::background::run_once(&context.config().identifier) {
+            eprintln!("TokenMeter background collection: {error}");
+        }
+        return;
+    }
     let updater_available = updater::updater_configured(context.config().plugins.0.get("updater"));
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     let builder = builder
@@ -272,6 +281,12 @@ fn main() {
         updater::updater_install,
         #[cfg(feature = "token-meter")]
         token_meter::token_meter_dashboard,
+        #[cfg(feature = "token-meter")]
+        token_meter::token_meter_collect_usage,
+        #[cfg(feature = "token-meter")]
+        token_meter::token_meter_background_enabled,
+        #[cfg(feature = "token-meter")]
+        token_meter::token_meter_set_background,
         #[cfg(feature = "token-meter")]
         token_meter::token_meter_refresh_account,
         #[cfg(feature = "token-meter")]

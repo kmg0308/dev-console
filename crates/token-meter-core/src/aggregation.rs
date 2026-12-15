@@ -154,6 +154,20 @@ pub enum BucketInterval {
 }
 
 impl BucketInterval {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Minute => "1m",
+            Self::FiveMinutes => "5m",
+            Self::TenMinutes => "10m",
+            Self::TwentyMinutes => "20m",
+            Self::ThirtyMinutes => "30m",
+            Self::Hour => "1h",
+            Self::Day => "1d",
+            Self::Week => "1w",
+            Self::Month => "1mo",
+        }
+    }
+
     pub const DASHBOARD_CASES: [Self; 9] = [
         Self::Minute,
         Self::FiveMinutes,
@@ -383,6 +397,18 @@ pub fn buckets<Tz: TimeZone>(
 where
     Tz::Offset: Copy,
 {
+    buckets_for(events.iter(), bucket, timezone, first_weekday)
+}
+
+pub(crate) fn buckets_for<'a, Tz: TimeZone>(
+    events: impl IntoIterator<Item = &'a TokenEvent>,
+    bucket: BucketInterval,
+    timezone: &Tz,
+    first_weekday: Weekday,
+) -> Vec<TimeBucket>
+where
+    Tz::Offset: Copy,
+{
     let mut grouped: BTreeMap<DateTime<Utc>, BTreeMap<TokenSource, TokenUsage>> = BTreeMap::new();
     for event in events {
         let source_usage = grouped
@@ -450,19 +476,26 @@ where
 }
 
 pub fn grouped(events: &[TokenEvent], key: impl Fn(&TokenEvent) -> &str) -> Vec<GroupedUsageRow> {
+    grouped_usage(events.iter().map(|event| (event, 1)), key)
+}
+
+pub(crate) fn grouped_usage<'a>(
+    events: impl IntoIterator<Item = (&'a TokenEvent, usize)>,
+    key: impl Fn(&TokenEvent) -> &str,
+) -> Vec<GroupedUsageRow> {
     let mut rows: BTreeMap<String, GroupedUsageRow> = BTreeMap::new();
-    for event in events {
+    for (event, count) in events {
         let key = key(event).to_owned();
         rows.entry(key.clone())
             .and_modify(|row| {
                 row.usage = row.usage.adding(event.usage);
-                row.count = row.count.saturating_add(1);
+                row.count = row.count.saturating_add(count);
                 row.last_active = row.last_active.max(event.timestamp);
             })
             .or_insert(GroupedUsageRow {
                 key,
                 usage: event.usage,
-                count: 1,
+                count,
                 last_active: event.timestamp,
             });
     }

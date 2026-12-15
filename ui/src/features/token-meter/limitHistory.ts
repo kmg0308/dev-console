@@ -38,7 +38,7 @@ export function historyPaths(samples: WeeklyHistorySample[], interval: HistoryIn
   let segment = "";
   let segmentStart = 0;
   let segmentPoints = 0;
-  let previous: { timestamp: number; x: number; y: number; resetsAt: string } | undefined;
+  let previous: { timestamp: number; x: number; y: number; resetsAt: number; usedPercent: number } | undefined;
 
   function finishSegment() {
     if (!previous) return;
@@ -51,7 +51,10 @@ export function historyPaths(samples: WeeklyHistorySample[], interval: HistoryIn
     if (!(timestamp >= interval.start && timestamp <= interval.end) || !Number.isFinite(sample.usedPercent)) continue;
     const x = (timestamp - interval.start) / duration * 1_000;
     const y = 178 - Math.max(0, Math.min(100, sample.usedPercent)) * 1.76;
-    const sameCycle = previous?.resetsAt === sample.resetsAt;
+    const resetsAt = Date.parse(sample.resetsAt);
+    const sameCycle = previous && timestamp < Math.min(previous.resetsAt, resetsAt)
+      && (previous.resetsAt === resetsAt
+        || (Math.abs(previous.resetsAt - resetsAt) <= 2_000 && sample.usedPercent >= previous.usedPercent));
     if (previous && sameCycle && timestamp - previous.timestamp <= 3 * HISTORY_MINUTE) {
       segment += ` L ${x} ${y}`;
       segmentPoints++;
@@ -62,7 +65,7 @@ export function historyPaths(samples: WeeklyHistorySample[], interval: HistoryIn
       segmentStart = x;
       segmentPoints = 1;
     }
-    previous = { timestamp, x, y, resetsAt: sample.resetsAt };
+    previous = { timestamp, x, y, resetsAt, usedPercent: sample.usedPercent };
   }
   finishSegment();
   return paths;
@@ -117,6 +120,9 @@ if (nodeProcess?.argv[1]?.replace(/\\/g, "/").endsWith("/limitHistory.ts")) {
   check(paths.line === "M 25 178 L 225 134 M 825 90 h .01 M 925 2 h .01", "connect a 120-second delay but separate long gaps and resets");
   check(paths.gaps === "M 225 134 L 825 90", "only the long same-cycle gap has a separate path");
   check(paths.area === "M 25 178 L 225 134 L 225 178 L 25 178 Z", "fill only solid multi-point segments to the baseline");
+  const jitter = { ...samples[1], resetsAt: new Date(Date.parse(reset) + 2_000).toISOString() };
+  check(historyPaths([samples[0], jitter], interval).line.includes(" L "), "connect observations despite a two-second shift before reset");
+  check(!historyPaths([{ ...samples[0], usedPercent: 60 }, jitter], interval).line.includes(" L "), "keep a break when usage drops and reset time changes");
   const exactBoundary = { ...samples[1], fetchedAt: new Date(start + 3 * HISTORY_MINUTE + 15_000).toISOString() };
   check(historyPaths([samples[0], exactBoundary], interval).gaps === "", "three minutes is still solid");
   check(historyPaths([samples[0], { ...exactBoundary, fetchedAt: new Date(start + 3 * HISTORY_MINUTE + 15_001).toISOString() }], interval).gaps !== "", "more than three minutes is a gap");

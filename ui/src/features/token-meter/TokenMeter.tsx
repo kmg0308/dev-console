@@ -24,7 +24,7 @@ import {
   XCircle,
 } from "@phosphor-icons/react";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { pickDirectory } from "../../folder-dialog";
 import { WeeklyHistory } from "./WeeklyHistory";
 import type { WeeklyHistorySample } from "./limitHistory";
@@ -104,6 +104,7 @@ type DashboardSelection = {
 export type DashboardSnapshot = {
   generatedAt: Timestamp;
   selection: DashboardSelection;
+  effectiveBucket?: string;
   eventCount: number;
   sessionCount: number;
   total: TokenUsage;
@@ -145,6 +146,7 @@ export type TokenMeterUpdate = {
 };
 
 type DashboardRequest = DashboardSelection;
+type AccountSnapshot = Pick<DashboardSnapshot, "codexAccount" | "weeklyHistory" | "historyError">;
 type ActionState = { kind: "idle" | "working" | "success" | "error"; scope?: "sources" | "sync"; message?: string };
 type CleanupPlan = { planId: string; candidateCount: number; totalBytes: string };
 type ChartSegment = { label: string; value: bigint; className: string };
@@ -345,8 +347,13 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const [loadError, setLoadError] = useState<string>();
   const [accountError, setAccountError] = useState<string>();
   const [reload, setReload] = useState(0);
-  const refreshRequested = useRef(false);
-  const refreshAfterLoad = useRef(true);
+  const [collecting, setCollecting] = useState(false);
+  const collectionInFlight = useRef(false);
+  const collectionPending = useRef(false);
+  const [account, setAccount] = useState<AccountSnapshot>();
+  const accountRequest = useRef<Promise<AccountSnapshot> | undefined>(undefined);
+  const [backgroundEnabled, setBackgroundEnabled] = useState<boolean>();
+  const [backgroundUpdating, setBackgroundUpdating] = useState(false);
   const [exact, setExact] = useState(false);
   const exactInitialized = useRef(false);
   const [activeBucket, setActiveBucket] = useState(0);
@@ -359,24 +366,31 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const sourcePathsDirty = useRef(false);
   const [action, setAction] = useState<ActionState>({ kind: "idle" });
   const [now, setNow] = useState(Date.now());
-  const loadInFlight = useRef(false);
-  const pendingLoad = useRef(false);
-  const currentSnapshot = useRef(snapshot);
-  currentSnapshot.current = snapshot;
-  const accountRefreshInFlight = useRef(false);
-  const accountVersion = useRef(0);
-
-  function refreshDashboard() {
-    refreshRequested.current = true;
-    setReload((value) => value + 1);
-  }
-
-  useEffect(() => {
-    if (loadInFlight.current) {
-      pendingLoad.current = true;
+  const refreshDashboard = useCallback(async function collect() {
+    if (collectionInFlight.current) {
+      collectionPending.current = true;
       return;
     }
-    pendingLoad.current = false;
+    collectionInFlight.current = true;
+    setCollecting(true);
+    setLoadError(undefined);
+    try {
+      await invoke<boolean>("token_meter_collect_usage");
+      setReload((value) => value + 1);
+    } catch (reason) {
+      const message = errorMessage(reason);
+      if (message !== "TokenMeter refresh was cancelled.") setLoadError(message);
+    } finally {
+      collectionInFlight.current = false;
+      setCollecting(false);
+      if (collectionPending.current) {
+        collectionPending.current = false;
+        void collect();
+      }
+    }
+  }, []);
+
+  useEffect(() => {
     let stale = false;
     const request: DashboardRequest = {
       source,
@@ -388,18 +402,10 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         ...(device ? { device } : {}),
       },
     };
-    const refresh = refreshRequested.current;
-    const requestedAccountVersion = accountVersion.current;
-    refreshRequested.current = false;
-    loadInFlight.current = true;
-    if (refresh || !snapshot) setLoading(true);
-    setLoadError(undefined);
-    invoke<DashboardSnapshot>("token_meter_dashboard", { request, refresh })
+    invoke<DashboardSnapshot>("token_meter_dashboard", { request })
       .then((value) => {
         if (stale) return;
-        setSnapshot((current) => current && accountVersion.current !== requestedAccountVersion
-          ? { ...value, codexAccount: current.codexAccount, weeklyHistory: current.weeklyHistory, historyError: current.historyError }
-          : value);
+        setSnapshot(value);
         setProject(value.selection.filters.project ?? "");
         setModel(value.selection.filters.model ?? "");
         setDevice(value.selection.filters.device ?? "");
@@ -418,78 +424,78 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
             codexExecutablePath: value.settings.codexExecutablePath ?? "",
           });
         }
-        if (!refresh && refreshAfterLoad.current) {
-          refreshAfterLoad.current = false;
-          refreshRequested.current = true;
-          pendingLoad.current = true;
-        }
       })
       .catch((reason: unknown) => {
-        const message = errorMessage(reason);
-        if (!stale && message !== "TokenMeter refresh was cancelled.") setLoadError(message);
+        if (!stale) setLoadError(errorMessage(reason));
       })
       .finally(() => {
-        loadInFlight.current = false;
         if (!stale) setLoading(false);
-        if (pendingLoad.current) {
-          pendingLoad.current = false;
-          setReload((value) => value + 1);
-        }
       });
     return () => { stale = true; };
   }, [source, range, bucket, project, model, device, reload]);
 
   useEffect(() => {
-    if (snapshot?.codexAccount?.status !== "updating") return;
-    const timer = window.setTimeout(() => setReload((value) => value + 1), 1_000);
-    return () => window.clearTimeout(timer);
-  }, [snapshot?.codexAccount?.status, snapshot?.generatedAt]);
-
-  useEffect(() => {
+    if (!collectionInFlight.current) void refreshDashboard();
     const refreshTimer = window.setInterval(() => {
-      if (document.visibilityState === "visible" && !loadInFlight.current) refreshDashboard();
-    }, 5 * 60_000);
-    const clockTimer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => {
-      window.clearInterval(refreshTimer);
-      window.clearInterval(clockTimer);
-    };
-  }, []);
+      if (document.visibilityState === "visible" && !collectionInFlight.current) void refreshDashboard();
+    }, 60_000);
+    return () => window.clearInterval(refreshTimer);
+  }, [refreshDashboard]);
 
   useEffect(() => {
     let stale = false;
-    let retry: number | undefined;
+    let inFlight = false;
     async function refreshAccount() {
-      window.clearTimeout(retry);
-      retry = undefined;
-      if (stale || document.visibilityState !== "visible" || accountRefreshInFlight.current || !currentSnapshot.current) return;
-      const latest = currentSnapshot.current.weeklyHistory?.at(-1);
-      if (latest && Math.floor(Date.parse(latest.fetchedAt) / 60_000) === Math.floor(Date.now() / 60_000)) return;
-      accountRefreshInFlight.current = true;
+      if (stale || inFlight || document.visibilityState !== "visible") return;
+      setNow(Date.now());
+      inFlight = true;
       try {
-        const account = await invoke<Pick<DashboardSnapshot, "codexAccount" | "weeklyHistory" | "historyError">>("token_meter_refresh_account");
+        accountRequest.current ??= invoke<AccountSnapshot>("token_meter_refresh_account")
+          .finally(() => { accountRequest.current = undefined; });
+        const result = await accountRequest.current;
         if (!stale) {
-          accountVersion.current += 1;
+          setAccount(result);
           setAccountError(undefined);
-          setSnapshot((current) => current ? { ...current, ...account, historyError: account.historyError } : current);
-          if (account.codexAccount?.status === "updating") retry = window.setTimeout(() => void refreshAccount(), 1_000);
         }
       } catch (reason) {
         if (!stale) setAccountError(errorMessage(reason));
       } finally {
-        accountRefreshInFlight.current = false;
+        inFlight = false;
       }
     }
+    void refreshAccount();
     const timer = window.setInterval(() => void refreshAccount(), 60_000);
     const onVisibility = () => { void refreshAccount(); };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       stale = true;
       window.clearInterval(timer);
-      window.clearTimeout(retry);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
+
+  useEffect(() => {
+    let stale = false;
+    invoke<boolean | null>("token_meter_background_enabled").then((enabled) => {
+      if (!stale) setBackgroundEnabled(enabled ?? undefined);
+    }).catch((reason) => {
+      if (!stale) setAction({ kind: "error", scope: "sources", message: errorMessage(reason) });
+    });
+    return () => { stale = true; };
+  }, []);
+
+  async function toggleBackground() {
+    setBackgroundUpdating(true);
+    try {
+      const enabled = await invoke<boolean>("token_meter_set_background", { enabled: !backgroundEnabled });
+      setBackgroundEnabled(enabled);
+      setAction({ kind: "idle" });
+    } catch (reason) {
+      setAction({ kind: "error", scope: "sources", message: errorMessage(reason) });
+    } finally {
+      setBackgroundUpdating(false);
+    }
+  }
 
   async function previewCleanup() {
     setAction({ kind: "working", scope: "sources", message: "Checking old sessions…" });
@@ -626,22 +632,22 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
           <div className="tm-product"><span className="tm-product-icon"><ChartBar size={18} weight="bold" /></span><h2 id="token-meter-title">TokenMeter</h2></div>
           <div className="tm-header-actions">
             <button className="tm-button tm-source-button" type="button" aria-expanded={sourceOpen} aria-controls="tm-source-selector" onClick={() => setSourceOpen((value) => !value)}>{selectedSource}{sourceOpen ? <CaretUp weight="bold" /> : <CaretDown weight="bold" />}</button>
-            <button className="tm-icon-button" type="button" aria-label="Refresh" title="Refresh" disabled={loading} onClick={refreshDashboard}><ArrowsClockwise className={loading ? "tm-spin" : ""} weight="bold" /></button>
+            <button className="tm-icon-button" type="button" aria-label="Refresh" title="Refresh" disabled={collecting} onClick={refreshDashboard}><ArrowsClockwise className={collecting ? "tm-spin" : ""} weight="bold" /></button>
             {update && <button className={`tm-button${update.availableVersion ? " tm-primary" : ""}`} type="button" aria-label={update.availableVersion ? "Update available" : "Updates"} disabled={update.busy} onClick={update.onOpen}>{update.busy ? <ArrowsClockwise className="tm-spin" weight="bold" /> : <DownloadSimple weight={update.availableVersion ? "fill" : "bold"} />}<span>{update.availableVersion ? "Update" : "Updates"}</span></button>}
           </div>
         </div>
         {sourceOpen && <div className="tm-source-tabs" id="tm-source-selector" role="group" aria-label="Token source">{SOURCES.map((option) => <button className={source === option.value ? "selected" : ""} type="button" aria-pressed={source === option.value} onClick={() => { setSource(option.value); setSourceOpen(false); }} key={option.value}>{option.label}</button>)}</div>}
       </header>
 
-      <CodexLimits account={snapshot.codexAccount} now={now} />
-      <details className="tm-details tm-limit-history"><summary><CollapsibleLabel>7 day usage history</CollapsibleLabel></summary><WeeklyHistory samples={snapshot.weeklyHistory ?? []} error={snapshot.historyError ?? accountError} now={now} /></details>
+      <CodexLimits account={account?.codexAccount} now={now} />
+      <details className="tm-details tm-limit-history"><summary><CollapsibleLabel>7 day usage history</CollapsibleLabel></summary><WeeklyHistory samples={account?.weeklyHistory ?? []} error={account?.historyError ?? accountError} now={now} /></details>
 
       {update?.availableVersion && <section className="tm-card tm-update-banner" aria-label="Update available"><DownloadSimple size={18} weight="fill" /><p>{update.status || `Version ${update.availableVersion} is available`}</p><button className="tm-button tm-primary" type="button" disabled={update.busy} onClick={update.onInstall}>Update Now</button><button className="tm-button" type="button" disabled={update.busy} onClick={update.onOpen}>Details</button></section>}
 
       <section className="tm-card tm-summary" aria-labelledby="tm-summary-title">
         <div className="tm-section-heading">
           <div className="tm-summary-context"><span className="tm-compact-pill"><Clock weight="bold" />{range}</span>{snapshot.settings.syncFolderPath && <label className="tm-select-control"><Monitor weight="bold" /><span className="tm-sr-only">Device</span><select value={device} onChange={(event) => setDevice(event.target.value)}><option value="">All Devices</option>{snapshot.filterOptions.devices.map((value) => <option value={value.id} key={value.id}>{value.name}</option>)}</select><CaretDown className="tm-select-chevron" weight="bold" /></label>}</div>
-          <div className="tm-summary-actions"><button className={`tm-icon-button tm-compact-icon${exact ? " selected" : ""}`} type="button" aria-label="Show exact token counts with separators" aria-pressed={exact} onClick={() => void saveExactNumbers(!exact)}><NumberCircleZero weight={exact ? "fill" : "bold"} /></button>{loading && <span className="tm-scanning"><ArrowsClockwise className="tm-spin" weight="bold" />Scanning</span>}</div>
+          <div className="tm-summary-actions"><button className={`tm-icon-button tm-compact-icon${exact ? " selected" : ""}`} type="button" aria-label="Show exact token counts with separators" aria-pressed={exact} onClick={() => void saveExactNumbers(!exact)}><NumberCircleZero weight={exact ? "fill" : "bold"} /></button>{collecting && <span className="tm-scanning"><ArrowsClockwise className="tm-spin" weight="bold" />Scanning</span>}</div>
         </div>
         <p className={`tm-total${exact ? " exact" : ""}`} id="tm-summary-title">{formatTokens(snapshot.total.total, exact)} <span>tokens</span></p>
         <dl className="tm-metrics">
@@ -659,10 +665,11 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         <div className="tm-section-heading">
           <h3 id="tm-usage-title">Usage</h3>
           <div className="tm-controls">
-            <label className="tm-select-control"><CalendarBlank weight="bold" /><span className="tm-sr-only">Range</span><select value={range} onChange={(event) => { refreshRequested.current = true; setRange(event.target.value); }}>{RANGES.map((value) => <option key={value}>{value}</option>)}</select><CaretDown className="tm-select-chevron" weight="bold" /></label>
+            <label className="tm-select-control"><CalendarBlank weight="bold" /><span className="tm-sr-only">Range</span><select value={range} onChange={(event) => setRange(event.target.value)}>{RANGES.map((value) => <option key={value}>{value}</option>)}</select><CaretDown className="tm-select-chevron" weight="bold" /></label>
             <label className="tm-select-control"><ChartBarHorizontal weight="bold" /><span className="tm-sr-only">Bucket</span><select value={bucket} onChange={(event) => setBucket(event.target.value)}>{BUCKETS.map(([value, label]) => <option value={value} key={value}>{value === "auto" ? `${label}: ${autoBucketLabel(range)}` : label}</option>)}</select><CaretDown className="tm-select-chevron" weight="bold" /></label>
           </div>
         </div>
+        {snapshot.effectiveBucket && snapshot.selection.bucket === bucket && bucket !== "auto" && snapshot.effectiveBucket !== bucket && snapshot.selection.range === range && <p className="tm-notice" role="status">Showing {BUCKETS.find(([value]) => value === snapshot.effectiveBucket)?.[1]} bars for this range.</p>}
         <div className="tm-chart-card">
           {snapshot.buckets.length === 0 ? <p className="tm-empty">No data</p> : <>
             <div className={`tm-chart-layout${exact ? " exact" : ""}`}>
@@ -701,6 +708,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         <details className="tm-details tm-advanced"><summary><CollapsibleLabel>Advanced</CollapsibleLabel></summary><div className="tm-advanced-content">
           <form className="tm-source-settings" onSubmit={(event) => { event.preventDefault(); void saveSourcePaths(); }}><p>Blank paths use verified platform defaults when available. Set an absolute Codex executable path only to override the platform lookup.</p><label>Codex home<input type="text" value={sourcePaths.codexHome} placeholder="Absolute path to the Codex data folder" spellCheck={false} onChange={(event) => { sourcePathsDirty.current = true; setSourcePaths((paths) => ({ ...paths, codexHome: event.target.value })); }} /></label><label>Claude projects<input type="text" value={sourcePaths.claudeProjectsPath} placeholder="Absolute path to the Claude projects folder" spellCheck={false} onChange={(event) => { sourcePathsDirty.current = true; setSourcePaths((paths) => ({ ...paths, claudeProjectsPath: event.target.value })); }} /></label><label>Hermes database<input type="text" value={sourcePaths.hermesDatabasePath} placeholder="Absolute path to the Hermes state database" spellCheck={false} onChange={(event) => { sourcePathsDirty.current = true; setSourcePaths((paths) => ({ ...paths, hermesDatabasePath: event.target.value })); }} /></label><label>Codex executable<input type="text" value={sourcePaths.codexExecutablePath} placeholder="Absolute path to the Codex executable" spellCheck={false} onChange={(event) => { sourcePathsDirty.current = true; setSourcePaths((paths) => ({ ...paths, codexExecutablePath: event.target.value })); }} /></label><div className="tm-actions"><button className="tm-button tm-primary" type="submit" disabled={action.kind === "working"}>Save Paths</button></div></form>
           <form className="tm-manual-sync" onSubmit={(event) => { event.preventDefault(); void saveSyncFolder(syncPath.trim()); }}><label>Manual sync folder path<input type="text" value={syncPath} placeholder="Enter an absolute folder path" onChange={(event) => { setSyncPath(event.target.value); syncPathDirty.current = true; }} /></label><button className="tm-button" type="submit" disabled={!syncPath.trim() || action.kind === "working"}><Folder weight="bold" />Use Folder</button></form>
+          {backgroundEnabled !== undefined && <label><input type="checkbox" checked={backgroundEnabled} disabled={backgroundUpdating} onChange={() => void toggleBackground()} /> Collect usage in the background</label>}
           <div className="tm-advanced-actions"><button className="tm-button" type="button" disabled={action.kind === "working"} onClick={rebuildCache}><Wrench weight="bold" />Rebuild Cache</button></div>
         </div></details>
         {action.scope === "sources" && <div className={`tm-notice${action.kind === "error" ? " tm-error" : ""}`} role={action.kind === "error" ? "alert" : "status"}>{action.message}</div>}
