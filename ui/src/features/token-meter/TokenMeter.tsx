@@ -27,7 +27,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { pickDirectory } from "../../folder-dialog";
 import { WeeklyHistory } from "./WeeklyHistory";
-import type { WeeklyHistorySample } from "./limitHistory";
+import { remainingLimitPercent, type WeeklyHistorySample } from "./limitHistory";
 import "./token-meter.css";
 
 type TokenSource = "all" | "codex" | "claude";
@@ -89,8 +89,8 @@ type CodexAccount = {
   status: string;
   message?: string;
   fetchedAt?: Timestamp;
-  fiveHour?: RateLimitWindow;
-  weekly?: RateLimitWindow;
+  fiveHour?: RateLimitWindow | null;
+  weekly?: RateLimitWindow | null;
   resetCredits?: { availableCount: number; expirations: Timestamp[] };
 };
 
@@ -666,7 +666,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
       </header>
 
       <CodexLimits account={account?.codexAccount} now={now} />
-      <details className="tm-details tm-limit-history"><summary><CollapsibleLabel>7 day usage history</CollapsibleLabel></summary><WeeklyHistory samples={account?.weeklyHistory ?? []} error={account?.historyError ?? accountError} now={now} /></details>
+      <details className="tm-details tm-limit-history"><summary><CollapsibleLabel>7 day limit history</CollapsibleLabel></summary><WeeklyHistory samples={account?.weeklyHistory ?? []} error={account?.historyError ?? accountError} now={now} /></details>
 
       {update?.availableVersion && <section className="tm-card tm-update-banner" aria-label="Update available"><DownloadSimple size={18} weight="fill" /><p>{update.status || `Version ${update.availableVersion} is available`}</p><button className="tm-button tm-primary" type="button" disabled={update.busy} onClick={update.onInstall}>Update Now</button><button className="tm-button" type="button" disabled={update.busy} onClick={update.onOpen}>Details</button></section>}
 
@@ -750,10 +750,43 @@ function UsageTable({ title, keyLabel, rows, exact, formatKey = (value) => value
 }
 
 function CodexLimits({ account, now }: { account?: CodexAccount | null; now: number }) {
-  const windows: Array<[string, RateLimitWindow | undefined]> = [["5 hour", account?.fiveHour], ["7 day", account?.weekly]];
+  const windows: Array<[string, RateLimitWindow | null | undefined]> = [["7 day", account?.weekly]];
+  if (account?.fiveHour) windows.unshift(["5 hour", account.fiveHour]);
   const status = account?.status === "updating" ? "Updating…" : account?.message ? "Could not refresh" : account?.fetchedAt ? `Updated ${formatTime(account.fetchedAt)}` : account?.status || "Checking account";
   const unavailable = <div className="tm-unavailable"><strong>—</strong><small>Not provided by Codex</small></div>;
-  return <section className="tm-limits-section" aria-labelledby="tm-limits-title"><div className="tm-card tm-limits"><header><Gauge size={16} weight="bold" /><h3 id="tm-limits-title">Codex limits</h3><span className={account?.message ? "tm-warning" : ""}>{account?.message && <Warning weight="fill" />}{status}</span></header><div className="tm-limit-grid">{windows.map(([label, window]) => <div key={label}><p className="tm-label">{label}</p>{window ? <><div className="tm-limit-value"><strong>{Math.max(0, window.remainingPercent ?? 100 - window.usedPercent)}% left</strong></div><progress className={(window.remainingPercent ?? 100 - window.usedPercent) <= 10 ? "warning" : (window.remainingPercent ?? 100 - window.usedPercent) <= 30 ? "violet" : ""} max="100" value={Math.max(0, window.remainingPercent ?? 100 - window.usedPercent)} /><small>{resetText(window.resetsAt)}<br />Resets in {countdown(window.resetsAt, now)}</small></> : unavailable}</div>)}<div><p className="tm-label">Reset credits</p>{account?.resetCredits ? <><strong>{integer.format(account.resetCredits.availableCount)} available</strong><small>{account.resetCredits.availableCount === 0 ? "No reset credits available" : account.resetCredits.expirations.length ? account.resetCredits.expirations.slice(0, account.resetCredits.availableCount).map((value, index) => <span key={`${String(value)}-${index}`}>Credit {index + 1} expires {formatDate(value, true)}</span>) : "Expiration details unavailable"}</small></> : unavailable}</div></div>{account?.message && <p className="tm-account-error" role="status">{account.message}</p>}</div></section>;
+  return (
+    <section className="tm-limits-section" aria-labelledby="tm-limits-title">
+      <div className="tm-card tm-limits">
+        <header>
+          <Gauge size={16} weight="bold" />
+          <h3 id="tm-limits-title">Codex limits</h3>
+          <span className={account?.message ? "tm-warning" : ""}>{account?.message && <Warning weight="fill" />}{status}</span>
+        </header>
+        <div className="tm-limit-grid">
+          {windows.map(([label, window]) => {
+            if (!window) return <div key={label}><p className="tm-label">{label}</p>{unavailable}</div>;
+            const remaining = remainingLimitPercent(window.usedPercent, window.remainingPercent);
+            return (
+              <div key={label}>
+                <p className="tm-label">{label}</p>
+                <div className="tm-limit-value"><strong>{remaining}% left</strong></div>
+                <progress className={remaining <= 10 ? "warning" : remaining <= 30 ? "violet" : ""} aria-label={`${label} limit remaining`} max="100" value={remaining} />
+                <small>{resetText(window.resetsAt)}<br />Resets in {countdown(window.resetsAt, now)}</small>
+              </div>
+            );
+          })}
+          <div>
+            <p className="tm-label">Reset credits</p>
+            {account?.resetCredits ? <>
+              <strong>{integer.format(account.resetCredits.availableCount)} available</strong>
+              <small>{account.resetCredits.availableCount === 0 ? "No reset credits available" : account.resetCredits.expirations.length ? account.resetCredits.expirations.slice(0, account.resetCredits.availableCount).map((value, index) => <span key={`${String(value)}-${index}`}>Credit {index + 1} expires {formatDate(value, true)}</span>) : "Expiration details unavailable"}</small>
+            </> : unavailable}
+          </div>
+        </div>
+        {account?.message && <p className="tm-account-error" role="status">{account.message}</p>}
+      </div>
+    </section>
+  );
 }
 
 function SourceStatus({ status }: { status: DataSourceStatus }) {

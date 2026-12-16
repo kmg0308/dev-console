@@ -4,9 +4,11 @@ import {
   HISTORY_DURATION,
   HISTORY_MINUTE,
   historyPaths,
+  historyY,
   localDateTimeInput,
   nearestHistorySample,
   presetHistoryInterval,
+  remainingLimitPercent,
   validHistoryInterval,
   type HistoryInterval,
   type WeeklyHistorySample,
@@ -36,6 +38,7 @@ export function WeeklyHistory({ samples, error, now }: { samples: WeeklyHistoryS
   const latest = samples.at(-1);
   const selectedAt = Math.max(interval.start, Math.min(interval.end, hovered ?? selected ?? (latest ? Date.parse(latest.fetchedAt) : interval.end)));
   const sample = nearestHistorySample(samples, selectedAt, interval);
+  const remaining = sample ? remainingLimitPercent(sample.usedPercent) : undefined;
   const guideAt = sample ? Date.parse(sample.fetchedAt) : selectedAt;
   const offset = guideAt - selectedAt;
   const closest = sample && Math.abs(offset) > 90_000 ? `Closest record · ${Math.round(Math.abs(offset) / HISTORY_MINUTE)}m ${offset < 0 ? "earlier" : "later"}` : undefined;
@@ -77,8 +80,8 @@ export function WeeklyHistory({ samples, error, now }: { samples: WeeklyHistoryS
 
   return <div className="tm-card tm-history-content">
     <div className="tm-section-heading">
-      <div className="tm-history-heading"><span className="tm-label">7 day usage</span>{sample && <output className="tm-history-value" aria-live={hovered == null && !brush ? "polite" : "off"}><strong>{sample.usedPercent}% <span>used</span></strong><time dateTime={sample.fetchedAt}>{sampleTime.format(Date.parse(sample.fetchedAt))}</time></output>}</div>
-      <label className="tm-select-control"><CalendarBlank weight="bold" /><span className="tm-sr-only">Usage history range</span><select aria-label="Usage history range" value={range} onChange={(event) => {
+      <div className="tm-history-heading"><span className="tm-label">7 day limit</span>{sample && <output className="tm-history-value" aria-live={hovered == null && !brush ? "polite" : "off"}><strong>{remaining}% <span>left</span></strong><time dateTime={sample.fetchedAt}>{sampleTime.format(Date.parse(sample.fetchedAt))}</time></output>}</div>
+      <label className="tm-select-control"><CalendarBlank weight="bold" /><span className="tm-sr-only">Limit history range</span><select aria-label="Limit history range" value={range} onChange={(event) => {
         const next = event.target.value as HistoryRange;
         if (next === "custom") chooseCustom(interval);
         else { setRange(next); setSelected(null); setHovered(null); setRangeError(undefined); }
@@ -95,7 +98,7 @@ export function WeeklyHistory({ samples, error, now }: { samples: WeeklyHistoryS
     {error && <p className="tm-account-error" role="status">{error}</p>}
     <div className="tm-chart-layout tm-history-chart-layout">
       <div className="tm-y-axis" aria-hidden="true">{[100, 75, 50, 25, 0].map((percent) => <span style={{ top: `${100 - percent}%` }} key={percent}>{percent}%</span>)}</div>
-      <div className="tm-chart tm-history-plot" role="img" aria-label={paths.line ? "7 day usage history. Click to inspect a time or drag to zoom. The inspection time can also be entered below." : "No usage history in this range. Choose a wider range or enable background collection under Advanced."} onPointerDown={(event) => {
+      <div className="tm-chart tm-history-plot" role="img" aria-label={paths.line ? "7 day remaining limit history. Click to inspect a time or drag to zoom. The inspection time can also be entered below." : "No limit history in this range. Choose a wider range or enable background collection under Advanced."} onPointerDown={(event) => {
         if (event.button !== 0) return;
         drag.current = { x: pointerPosition(event), interval };
         setHovered(null);
@@ -106,9 +109,9 @@ export function WeeklyHistory({ samples, error, now }: { samples: WeeklyHistoryS
         else if (event.pointerType === "mouse") setHovered(interval.start + x * (interval.end - interval.start));
       }} onPointerLeave={() => { if (!drag.current) setHovered(null); }} onPointerUp={endDrag} onPointerCancel={() => { drag.current = null; setBrush(null); setHovered(null); }} onLostPointerCapture={() => { drag.current = null; setBrush(null); }}>
         <svg viewBox="0 0 1000 180" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id={`${id}-fill`} x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="var(--tm-accent)" stopOpacity=".16" /><stop offset="1" stopColor="var(--tm-accent)" stopOpacity=".01" /></linearGradient></defs><path d={paths.area} fill={`url(#${id}-fill)`} /><path d={paths.gaps} className="tm-history-gap" vectorEffect="non-scaling-stroke" /><path d={paths.line} className="tm-history-line" vectorEffect="non-scaling-stroke" /></svg>
-        {!paths.line && <span className="tm-history-empty"><strong>No usage history in this range</strong><span>Choose a wider range or enable background collection under Advanced.</span></span>}
+        {!paths.line && <span className="tm-history-empty"><strong>No limit history in this range</strong><span>Choose a wider range or enable background collection under Advanced.</span></span>}
         {sample && <span className="tm-history-guide" aria-hidden="true" style={{ left: `${position(guideAt)}%` }} />}
-        {sample && <i className="tm-history-marker" aria-hidden="true" style={{ left: `${position(guideAt)}%`, top: `${(2 + (100 - sample.usedPercent) * 1.76) / 180 * 100}%` }} />}
+        {remaining != null && <i className="tm-history-marker" aria-hidden="true" style={{ left: `${position(guideAt)}%`, top: `${historyY(remaining) / 180 * 100}%` }} />}
         {brush && <span className="tm-history-brush" aria-hidden="true" style={{ left: `${Math.min(...brush) * 100}%`, width: `${Math.abs(brush[1] - brush[0]) * 100}%` }} />}
       </div>
       <div className="tm-x-axis" aria-hidden="true">{[0, .5, 1].map((ratio) => <span style={{ left: `${ratio * 100}%` }} key={ratio}>{(interval.end - interval.start >= 2 * 86_400_000 ? axisDate : axisTime).format(interval.start + ratio * (interval.end - interval.start))}</span>)}</div>

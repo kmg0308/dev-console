@@ -9,6 +9,14 @@ export type HistoryInterval = { start: number; end: number };
 export const HISTORY_MINUTE = 60_000;
 export const HISTORY_DURATION = 7 * 86_400_000;
 
+export function remainingLimitPercent(usedPercent: number, remainingPercent?: number): number {
+  return Math.max(0, Math.min(100, remainingPercent ?? 100 - usedPercent));
+}
+
+export function historyY(remainingPercent: number): number {
+  return 2 + (100 - remainingPercent) * 1.76;
+}
+
 export function presetHistoryInterval(range: "1h" | "24h" | "7d", now: number): HistoryInterval {
   const duration = range === "1h" ? 3_600_000 : range === "24h" ? 86_400_000 : HISTORY_DURATION;
   return { start: Math.floor((now - duration) / HISTORY_MINUTE) * HISTORY_MINUTE, end: now };
@@ -50,7 +58,7 @@ export function historyPaths(samples: WeeklyHistorySample[], interval: HistoryIn
     const timestamp = Date.parse(sample.fetchedAt);
     if (!(timestamp >= interval.start && timestamp <= interval.end) || !Number.isFinite(sample.usedPercent)) continue;
     const x = (timestamp - interval.start) / duration * 1_000;
-    const y = 178 - Math.max(0, Math.min(100, sample.usedPercent)) * 1.76;
+    const y = historyY(remainingLimitPercent(sample.usedPercent));
     const resetsAt = Date.parse(sample.resetsAt);
     const sameCycle = previous && timestamp < Math.min(previous.resetsAt, resetsAt)
       && (previous.resetsAt === resetsAt
@@ -96,11 +104,14 @@ if (nodeProcess?.argv[1]?.replace(/\\/g, "/").endsWith("/limitHistory.ts")) {
   }
 
   const reset = "2026-10-25T01:00:00Z";
+  check(remainingLimitPercent(48) === 52, "read the recorded percent as remaining capacity");
+  check(remainingLimitPercent(48, 0) === 0, "use the provided remaining percent, including zero");
+  check(remainingLimitPercent(110) === 0 && remainingLimitPercent(-10) === 100, "bound the displayed percent");
   const samples: WeeklyHistorySample[] = [
     { fetchedAt: new Date(start + 15_000).toISOString(), usedPercent: 0, resetsAt: reset },
     { fetchedAt: new Date(start + 2 * HISTORY_MINUTE + 15_000).toISOString(), usedPercent: 25, resetsAt: reset },
     { fetchedAt: new Date(start + 8 * HISTORY_MINUTE + 15_000).toISOString(), usedPercent: 50, resetsAt: reset },
-    { fetchedAt: new Date(start + 9 * HISTORY_MINUTE + 15_000).toISOString(), usedPercent: 100, resetsAt: "2026-11-01T01:00:00Z" },
+    { fetchedAt: new Date(start + 9 * HISTORY_MINUTE + 15_000).toISOString(), usedPercent: 0, resetsAt: "2026-11-01T01:00:00Z" },
   ];
   const original = JSON.stringify(samples);
   const interval = { start, end: start + 10 * HISTORY_MINUTE };
@@ -117,9 +128,9 @@ if (nodeProcess?.argv[1]?.replace(/\\/g, "/").endsWith("/limitHistory.ts")) {
   check(nearestHistorySample(samples, recordedAt, { start: recordedAt - HISTORY_MINUTE, end: recordedAt }) === samples[1], "include the range end");
 
   const paths = historyPaths(samples, interval);
-  check(paths.line === "M 25 178 L 225 134 M 825 90 h .01 M 925 2 h .01", "connect a 120-second delay but separate long gaps and resets");
-  check(paths.gaps === "M 225 134 L 825 90", "only the long same-cycle gap has a separate path");
-  check(paths.area === "M 25 178 L 225 134 L 225 178 L 25 178 Z", "fill only solid multi-point segments to the baseline");
+  check(paths.line === "M 25 2 L 225 46 M 825 90 h .01 M 925 2 h .01", "remaining capacity falls with use and returns to the top after a reset");
+  check(paths.gaps === "M 225 46 L 825 90", "only the long same-cycle gap has a separate path");
+  check(paths.area === "M 25 2 L 225 46 L 225 178 L 25 178 Z", "fill only solid multi-point segments to the baseline");
   const jitter = { ...samples[1], resetsAt: new Date(Date.parse(reset) + 2_000).toISOString() };
   check(historyPaths([samples[0], jitter], interval).line.includes(" L "), "connect observations despite a two-second shift before reset");
   check(!historyPaths([{ ...samples[0], usedPercent: 60 }, jitter], interval).line.includes(" L "), "keep a break when usage drops and reset time changes");
@@ -127,7 +138,7 @@ if (nodeProcess?.argv[1]?.replace(/\\/g, "/").endsWith("/limitHistory.ts")) {
   check(historyPaths([samples[0], exactBoundary], interval).gaps === "", "three minutes is still solid");
   check(historyPaths([samples[0], { ...exactBoundary, fetchedAt: new Date(start + 3 * HISTORY_MINUTE + 15_001).toISOString() }], interval).gaps !== "", "more than three minutes is a gap");
   const isolated = historyPaths(samples, { start: recordedAt - HISTORY_MINUTE, end: recordedAt });
-  check(isolated.line === "M 1000 134 h -.01" && isolated.area === "" && isolated.gaps === "", "exclude outside records and show the isolated endpoint without fill");
+  check(isolated.line === "M 1000 46 h -.01" && isolated.area === "" && isolated.gaps === "", "exclude outside records and show the isolated endpoint without fill");
   check(Object.values(historyPaths([], interval)).every((path) => path === ""), "empty paths");
   check(Object.values(historyPaths(samples, { start: now, end: start })).every((path) => path === ""), "invalid path interval");
   check(JSON.stringify(samples) === original, "do not modify or invent samples");
