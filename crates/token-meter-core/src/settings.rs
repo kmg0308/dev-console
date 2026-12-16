@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,8 @@ pub struct TokenMeterSettings {
     pub schema_version: u32,
     pub show_full_token_numbers: bool,
     pub local_device_id: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_colors: BTreeMap<String, u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_folder_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,6 +54,7 @@ impl TokenMeterSettings {
                 .local_device_id
                 .filter(|id| !id.trim().is_empty())
                 .unwrap_or_else(|| new_device_id.to_owned()),
+            device_colors: BTreeMap::new(),
             sync_folder_path: legacy.sync_folder_path.filter(|path| !path.is_empty()),
             codex_home: None,
             claude_projects_path: None,
@@ -59,6 +63,36 @@ impl TokenMeterSettings {
         };
         settings.save(settings_path)?;
         Ok(settings)
+    }
+
+    pub fn legacy_device_id(path: &Path) -> Result<Option<String>, SettingsError> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        Ok(LegacyPreferences::read(path)?
+            .local_device_id
+            .filter(|id| !id.trim().is_empty()))
+    }
+
+    pub fn assign_device_colors<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
+        let mut counts = [0usize; 10];
+        self.device_colors.retain(|_, index| {
+            if let Some(count) = counts.get_mut(usize::from(*index)) {
+                *count += 1;
+                true
+            } else {
+                false
+            }
+        });
+        for id in ids {
+            self.device_colors.entry(id.to_owned()).or_insert_with(|| {
+                let index = (0..counts.len())
+                    .min_by_key(|&index| counts[index])
+                    .unwrap();
+                counts[index] += 1;
+                index as u8
+            });
+        }
     }
 
     pub fn load(path: &Path) -> Result<Self, SettingsError> {
@@ -171,6 +205,36 @@ pub enum SettingsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_colors_are_distinct_for_ten_and_stable_when_devices_are_added() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = TokenMeterSettings::load_or_import(&path, None, "current").unwrap();
+        let ids: Vec<_> = (0..12).map(|index| format!("device-{index}")).collect();
+        settings.assign_device_colors(ids[..10].iter().map(String::as_str));
+        let first = settings.device_colors.clone();
+        assert_eq!(
+            first
+                .values()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            10
+        );
+        settings.save(&path).unwrap();
+        let mut settings = TokenMeterSettings::load(&path).unwrap();
+        settings.assign_device_colors(ids.iter().rev().map(String::as_str));
+        for (id, color) in first {
+            assert_eq!(settings.device_colors[&id], color);
+        }
+        assert_eq!(
+            settings.device_colors[&ids[11]],
+            settings.device_colors[&ids[0]]
+        );
+        assert!(settings.device_colors.values().all(|color| *color < 10));
+    }
+
     #[test]
     fn imports_legacy_preferences_without_mutating_them_and_keeps_device_id() {
         let directory = tempfile::tempdir().unwrap();
@@ -271,6 +335,7 @@ mod tests {
             schema_version: SETTINGS_SCHEMA_VERSION,
             show_full_token_numbers: false,
             local_device_id: "device-2".into(),
+            device_colors: BTreeMap::new(),
             sync_folder_path: Some("C:\\TokenMeter Sync".into()),
             codex_home: Some("C:\\Users\\me\\.codex".into()),
             claude_projects_path: Some("C:\\Users\\me\\.claude\\projects".into()),

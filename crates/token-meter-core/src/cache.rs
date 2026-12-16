@@ -15,7 +15,8 @@ use thiserror::Error;
 use crate::{
     CACHE_PARSER_VERSION,
     account::{CodexAccountUsage, WeeklyUsageSample},
-    models::{TokenEvent, TokenSource, TokenUsage},
+    models::{TokenDeviceMetadata, TokenEvent, TokenSource, TokenUsage},
+    sync::{SyncLedgerRecord, privacy_hash},
 };
 
 pub const MAX_FIXTURE_MIGRATION_BYTES: u64 = 16 * 1024 * 1024;
@@ -727,6 +728,116 @@ impl TokenEventCache {
                 .then(left.id.cmp(&right.id))
         });
         Ok(events)
+    }
+
+    pub(crate) fn legacy_local_events(
+        &self,
+        previous_id: &str,
+    ) -> Result<Vec<(String, TokenEvent)>, CacheError> {
+        let remote: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event_records WHERE device_id = ?1 AND origin_kind = 'sync_ledger')",
+            [previous_id],
+            |row| row.get(0),
+        )?;
+        if remote {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT origin_path, event_json FROM event_records
+             WHERE device_id = ?1 AND origin_kind = 'local_log'",
+        )?;
+        let mut rows = statement.query([previous_id])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            events.push((
+                row.get(0)?,
+                serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?)?,
+            ));
+        }
+        Ok(events)
+    }
+
+    pub(crate) fn migrate_local_device(
+        &self,
+        previous_id: &str,
+        current: &TokenDeviceMetadata,
+        events: Vec<(String, TokenEvent)>,
+        records: &[SyncLedgerRecord],
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<bool, CacheError> {
+        let current_records: HashMap<_, _> = records
+            .iter()
+            .filter(|record| record.device_id == current.id)
+            .map(|record| (record.event_id.as_str(), record))
+            .collect();
+        let mut proven = false;
+        for (_, event) in &events {
+            if let Some(record) = current_records.get(event.id.as_str()) {
+                if record.usage != event.usage
+                    || record.source != event.source
+                    || record.model != event.model
+                    || record.session_hash != privacy_hash(&event.session_id)
+                    || (record.timestamp - event.timestamp)
+                        .num_milliseconds()
+                        .abs()
+                        > 1
+                {
+                    return Ok(false);
+                }
+                proven = true;
+            }
+        }
+        if !proven || is_cancelled() {
+            return Ok(false);
+        }
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let mut changed_origins = HashSet::new();
+        for (path, event) in events {
+            if is_cancelled() {
+                return Ok(false);
+            }
+            let mut lookup = transaction.prepare_cached(
+                "SELECT origin_path, event_json FROM event_records
+                 WHERE device_id = ?1 AND event_id = ?2 AND origin_kind = 'local_log'",
+            )?;
+            let mut matches = lookup.query(params![current.id, event.id])?;
+            let mut same_origin = false;
+            while let Some(row) = matches.next()? {
+                let other: TokenEvent = serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?)?;
+                if other.usage != event.usage || other.source != event.source {
+                    return Ok(false);
+                }
+                same_origin |= row.get::<_, String>(0)? == path;
+            }
+            transaction.execute(
+                "DELETE FROM event_records WHERE origin_kind = 'local_log'
+                 AND origin_path = ?1 AND device_id = ?2 AND event_id = ?3",
+                params![path, previous_id, event.id],
+            )?;
+            if !same_origin {
+                insert_events(
+                    &transaction,
+                    OriginKind::LocalLog,
+                    &path,
+                    &[event.with_device(current)],
+                )?;
+            }
+            changed_origins.insert(path);
+        }
+        for path in changed_origins {
+            transaction.execute(
+                "UPDATE origin_files SET device_id = ?2,
+                   event_count = (SELECT COUNT(*) FROM event_records WHERE origin_kind = 'local_log' AND origin_path = ?1)
+                 WHERE origin_kind = 'local_log' AND origin_path = ?1 AND device_id = ?3",
+                params![path, current.id, previous_id],
+            )?;
+        }
+        if is_cancelled() {
+            return Ok(false);
+        }
+        transaction.commit()?;
+        Ok(true)
     }
 
     pub fn local_log_origins(

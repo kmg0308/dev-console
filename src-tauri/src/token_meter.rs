@@ -362,9 +362,18 @@ impl TokenMeterState {
             .open(self.data_dir.join("settings.lock"))
             .map_err(string_error)?;
         lock.lock().map_err(string_error)?;
+        let fallback_preferences = self
+            .legacy_preferences
+            .as_ref()
+            .map(|path| path.with_file_name("TokenMeter.plist"));
+        let preferences = self
+            .legacy_preferences
+            .as_deref()
+            .filter(|path| path.exists())
+            .or(fallback_preferences.as_deref());
         let mut settings = TokenMeterSettings::load_or_import(
             &self.settings_path(),
-            self.legacy_preferences.as_deref(),
+            preferences,
             &Uuid::new_v4().to_string(),
         )
         .map_err(string_error)?;
@@ -442,6 +451,21 @@ impl TokenMeterState {
         let sync_exists = settings.sync_folder_path.as_deref().is_some_and(|path| {
             invalid_sync_folder_status(path).is_none() && Path::new(path).is_dir()
         });
+        if !rebuild_cache
+            && synchronize_sync
+            && sync_exists
+            && let Some(path) = self.legacy_preferences.as_ref()
+            && let Ok(Some(previous_id)) =
+                TokenMeterSettings::legacy_device_id(&path.with_file_name("TokenMeter.plist"))
+            && let Some(folder) = settings.sync_folder_path.as_deref()
+        {
+            let device =
+                TokenDeviceMetadata::new(&settings.local_device_id, &self.local_device_name);
+            TokenSyncStore::new(folder, device)
+                .with_cache(&cache)
+                .migrate_legacy_local_device(&previous_id, &is_cancelled)
+                .map_err(string_error)?;
+        }
         let base = previous
             .as_ref()
             .filter(|status| status.sync_status.exists == sync_exists)
@@ -451,25 +475,33 @@ impl TokenMeterState {
                     status.scanned_at.min(Utc::now()) - ChronoDuration::hours(1),
                 )
             });
+        let scan_start = base
+            .map(|base| {
+                usage_index::dirty_days(&cache)
+                    .map(|days| days.first().copied().map_or(base, |day| day.min(base)))
+            })
+            .transpose()
+            .map_err(string_error)?;
         let mut scan = self.scan(
             settings,
             rebuild_cache,
             base,
-            base,
+            scan_start,
             synchronize_sync,
             &is_cancelled,
         )?;
         let changed_days = usage_index::dirty_days(&cache).map_err(string_error)?;
-        if let Some(base) = base {
+        if let Some(scan_start) = scan_start {
             // An older append or deletion can invalidate a partition outside the recent scan window.
             if let Some(&earliest) = changed_days.first()
-                && earliest < base
+                && earliest < scan_start
             {
                 scan.events = self.cached_scan(settings, Some(earliest))?.events;
             }
             if changed_days.is_empty() {
                 let count = scan.events.len();
                 usage_index::publish_status(&cache, scan).map_err(string_error)?;
+                self.store_device_colors(&cache)?;
                 return Ok(count);
             }
         }
@@ -483,7 +515,35 @@ impl TokenMeterState {
                 }
             },
         )?;
+        self.store_device_colors(&cache)?;
         Ok(count)
+    }
+
+    fn store_device_colors(&self, cache: &TokenEventCache) -> Result<(), String> {
+        if let Some(published) = usage_index::published_status(cache).map_err(string_error)? {
+            self.with_settings(|settings| {
+                let mut ids = std::iter::once(settings.local_device_id.as_str()).chain(
+                    published
+                        .sync_devices
+                        .iter()
+                        .map(|device| device.id.as_str()),
+                );
+                if ids.any(|id| !settings.device_colors.contains_key(id)) {
+                    let local_id = settings.local_device_id.clone();
+                    settings.assign_device_colors(
+                        std::iter::once(local_id.as_str()).chain(
+                            published
+                                .sync_devices
+                                .iter()
+                                .map(|device| device.id.as_str()),
+                        ),
+                    );
+                    settings.save(&self.settings_path()).map_err(string_error)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     fn begin_account_refresh(&self) -> Result<Option<u64>, String> {
@@ -1380,6 +1440,119 @@ mod tests {
             },
         });
         fs::write(path, format!("{value}\n")).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_mac_id_is_reconciled_with_its_current_ledger_before_republishing() {
+        use token_meter_core::{
+            dashboard::DashboardFilters,
+            models::TokenSource,
+            sync::{SyncLedgerRecord, read_ledger, rewrite_local_ledger_v2},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = state(directory.path());
+        let prefs = directory.path().join("local.tokenmeter.app.plist");
+        state.legacy_preferences = Some(prefs.clone());
+        let mut plist = plist::Dictionary::new();
+        plist.insert("tokenMeter.localDeviceId".into(), "previous-mac".into());
+        plist::Value::Dictionary(plist)
+            .to_file_xml(prefs.with_file_name("TokenMeter.plist"))
+            .unwrap();
+        let mut settings = state.load_settings().unwrap();
+        assert_eq!(settings.local_device_id, "previous-mac");
+
+        let sync = directory.path().join("sync");
+        fs::create_dir(&sync).unwrap();
+        settings.sync_folder_path = Some(sync.to_string_lossy().into_owned());
+        let sessions = state.home_dir.join(".codex/sessions");
+        let duplicate = sessions.join("duplicate.jsonl");
+        let unique = sessions.join("unique.jsonl");
+        write_codex_session(&duplicate, "2026-01-01T00:00:00.000Z", 10);
+        write_codex_session(&unique, "2026-01-01T00:10:00.000Z", 20);
+        let mut previous = state
+            .scan(&settings, false, None, None, false, || false)
+            .unwrap();
+        let cache = TokenEventCache::open_or_create(&state.cache_path()).unwrap();
+        usage_index::prepare(&cache).unwrap();
+        previous.sync_status.exists = true;
+        usage_index::publish(&cache, previous.clone(), None, || false).unwrap();
+        fs::remove_file(duplicate).unwrap();
+        fs::remove_file(unique).unwrap();
+
+        settings.local_device_id = "current-mac".into();
+        settings.save(&state.settings_path()).unwrap();
+        let event = &previous.events[0];
+        let ledger_for = |id: &str, usage: token_meter_core::models::TokenUsage| {
+            let path = TokenSyncStore::new(&sync, TokenDeviceMetadata::new(id, "Test device"))
+                .local_ledger_path();
+            rewrite_local_ledger_v2(
+                &path,
+                vec![SyncLedgerRecord::v2(
+                    id.into(),
+                    "Test device".into(),
+                    event.id.clone(),
+                    event.timestamp,
+                    event.source,
+                    event.model.clone(),
+                    &event.project_path,
+                    &event.session_id,
+                    usage,
+                )],
+            )
+            .unwrap();
+            path
+        };
+        let peer = ledger_for("separate-pc", event.usage);
+        let current = ledger_for("current-mac", previous.events[1].usage);
+        let store = TokenSyncStore::new(
+            &sync,
+            TokenDeviceMetadata::new("current-mac", "Test device"),
+        )
+        .with_cache(&cache);
+        assert!(
+            !store
+                .migrate_legacy_local_device("previous-mac", || false)
+                .unwrap()
+        );
+        ledger_for("current-mac", event.usage);
+        let ambiguous = ledger_for("previous-mac", event.usage);
+        assert!(
+            !store
+                .migrate_legacy_local_device("previous-mac", || false)
+                .unwrap()
+        );
+        fs::remove_file(ambiguous).unwrap();
+        assert!(
+            state
+                .refresh_dashboard_data(&settings, false, true, || true)
+                .is_err()
+        );
+
+        let request = DashboardRequest {
+            source: TokenSource::All,
+            range: "All".into(),
+            bucket: "auto".into(),
+            filters: DashboardFilters::default(),
+        };
+        let before = serde_json::to_value(state.dashboard(&request).unwrap()).unwrap();
+        assert_eq!(before["total"]["total"], "30");
+        for _ in 0..2 {
+            state
+                .refresh_dashboard_data(&settings, false, true, || false)
+                .unwrap();
+            let after = serde_json::to_value(state.dashboard(&request).unwrap()).unwrap();
+            assert_eq!(after["total"]["total"], "40");
+            let devices = after["filterOptions"]["devices"].as_array().unwrap();
+            assert_eq!(devices.len(), 2);
+            assert_eq!(devices[0]["id"], "current-mac");
+            assert_eq!(devices[1]["id"], "separate-pc");
+            assert_ne!(devices[0]["name"], devices[1]["name"]);
+        }
+        assert_eq!(read_ledger(&current, None).unwrap().records.len(), 2);
+        assert_eq!(read_ledger(&peer, None).unwrap().records.len(), 1);
+        assert_eq!(state.load_settings().unwrap().device_colors.len(), 2);
     }
 
     #[test]

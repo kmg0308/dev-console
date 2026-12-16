@@ -409,27 +409,32 @@ pub(crate) fn buckets_for<'a, Tz: TimeZone>(
 where
     Tz::Offset: Copy,
 {
-    let mut grouped: BTreeMap<DateTime<Utc>, BTreeMap<TokenSource, TokenUsage>> = BTreeMap::new();
+    let mut grouped = BTreeMap::<_, TimeBucket>::new();
     for event in events {
-        let source_usage = grouped
-            .entry(bucket.start(event.timestamp, timezone, first_weekday))
-            .or_default();
-        source_usage
+        let start = bucket.start(event.timestamp, timezone, first_weekday);
+        let bucket = grouped.entry(start).or_insert_with(|| empty_bucket(start));
+        bucket.usage = bucket.usage.adding(event.usage);
+        let source = bucket
+            .source_usage
             .entry(event.source)
-            .and_modify(|usage| *usage = usage.adding(event.usage))
-            .or_insert(event.usage);
+            .or_insert(TokenUsage::ZERO);
+        *source = source.adding(event.usage);
+        let total = bucket
+            .device_totals
+            .entry(event.device_id.clone())
+            .or_default();
+        *total = total.saturating_add(event.usage.total);
     }
-    grouped
-        .into_iter()
-        .map(|(start, source_usage)| TimeBucket {
-            start,
-            usage: source_usage
-                .values()
-                .copied()
-                .fold(TokenUsage::ZERO, TokenUsage::adding),
-            source_usage,
-        })
-        .collect()
+    grouped.into_values().collect()
+}
+
+fn empty_bucket(start: DateTime<Utc>) -> TimeBucket {
+    TimeBucket {
+        start,
+        usage: TokenUsage::ZERO,
+        source_usage: BTreeMap::new(),
+        device_totals: BTreeMap::new(),
+    }
 }
 
 pub fn filled_buckets<Tz: TimeZone>(
@@ -459,11 +464,12 @@ where
     let mut current = start;
 
     while (current < end || (include_end && current == end)) && result.len() < max_count {
-        result.push(existing.get(&current).cloned().unwrap_or(TimeBucket {
-            start: current,
-            usage: TokenUsage::ZERO,
-            source_usage: BTreeMap::new(),
-        }));
+        result.push(
+            existing
+                .get(&current)
+                .cloned()
+                .unwrap_or_else(|| empty_bucket(current)),
+        );
         let Some(next) = bucket
             .next_start(current, timezone)
             .filter(|next| *next > current)

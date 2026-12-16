@@ -380,6 +380,8 @@ pub struct TimeBucket {
     pub start: DateTime<Utc>,
     pub usage: TokenUsage,
     pub source_usage: BTreeMap<TokenSource, TokenUsage>,
+    #[serde(default)]
+    pub device_totals: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -48,7 +48,7 @@ type UsageBucket = {
   start: Timestamp;
   end: Timestamp;
   usage: TokenUsage;
-  sourceUsage: Partial<Record<Exclude<TokenSource, "all">, TokenUsage>>;
+  deviceTotals: Record<string, TokenCount>;
 };
 
 type UsageRow = {
@@ -116,6 +116,7 @@ export type DashboardSnapshot = {
     projects: string[];
     models: string[];
     devices: Array<{ id: string; name: string }>;
+    deviceColors: Record<string, number>;
   };
   sourceStatuses: DataSourceStatus[];
   syncStatus: SyncStatus;
@@ -149,6 +150,7 @@ type DashboardRequest = DashboardSelection;
 type AccountSnapshot = Pick<DashboardSnapshot, "codexAccount" | "weeklyHistory" | "historyError">;
 type ActionState = { kind: "idle" | "working" | "success" | "error"; scope?: "sources" | "sync"; message?: string };
 type CleanupPlan = { planId: string; candidateCount: number; totalBytes: string };
+type DeviceSeries = { id: string; name: string; color: string; order: number };
 type ChartSegment = { label: string; value: bigint; className: string };
 type SourcePaths = { codexHome: string; claudeProjectsPath: string; hermesDatabasePath: string; codexExecutablePath: string };
 
@@ -156,6 +158,11 @@ const SOURCES: Array<{ value: TokenSource; label: string }> = [
   { value: "all", label: "All" },
   { value: "codex", label: "Codex" },
   { value: "claude", label: "Claude Code" },
+];
+
+const DEVICE_COLORS = [
+  "#63b8ff", "#ff8f40", "#43d696", "#c396ff", "#ffd85e",
+  "#fa78ae", "#4adddf", "#f66b65", "#8be15d", "#8793ff",
 ];
 
 const RANGES = ["30m", "1h", "3h", "6h", "8h", "12h", "24h", "Today", "Yesterday", "7d", "30d", "3m", "6m", "12m", "All"];
@@ -231,23 +238,12 @@ function usageComponents(usage: TokenUsage): ChartSegment[] {
   ].filter((segment) => segment.value > 0n);
 }
 
-function segmentsFor(bucket: UsageBucket, source: TokenSource): ChartSegment[] {
-  if (source !== "all") return usageComponents(bucket.usage);
-  return [
-    { label: "Codex", value: BigInt(bucket.sourceUsage.codex?.total ?? "0"), className: "tm-codex" },
-    { label: "Claude Code", value: BigInt(bucket.sourceUsage.claude?.total ?? "0"), className: "tm-claude" },
-  ].filter((segment) => segment.value > 0n);
-}
-
-function chartLegend(source: TokenSource): Array<Pick<ChartSegment, "label" | "className">> {
-  return source === "all"
-    ? [{ label: "Codex", className: "tm-codex" }, { label: "Claude Code", className: "tm-claude" }]
-    : [
-        { label: "Input", className: "tm-input" },
-        { label: "Cache", className: "tm-cache" },
-        { label: "Output", className: "tm-output" },
-        { label: "Reasoning", className: "tm-reasoning" },
-      ];
+function deviceSegments(bucket: UsageBucket, series: Map<string, DeviceSeries>) {
+  return Object.entries(bucket.deviceTotals).flatMap(([id, total]) => {
+    const device = series.get(id);
+    const value = BigInt(total);
+    return device && value > 0n ? [{ ...device, value }] : [];
+  }).sort((left, right) => left.order - right.order);
 }
 
 function niceMaximum(value: number) {
@@ -608,7 +604,19 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const change = snapshot.changePercent;
   const chartMaximum = niceMaximum(Math.max(1, ...snapshot.buckets.map((item) => tokenNumber(item.usage.total))));
   const selectedBucket = visibleBucket == null ? undefined : snapshot.buckets[visibleBucket];
-  const selectedSegments = selectedBucket ? segmentsFor(selectedBucket, source) : [];
+  const selectedDevice = snapshot.selection.filters.device;
+  const deviceSeries = new Map(snapshot.filterOptions.devices.flatMap(({ id, name }, order) => {
+    if (selectedDevice && selectedDevice !== id) return [];
+    const color = DEVICE_COLORS[snapshot.filterOptions.deviceColors[id] ?? 0];
+    return [[id, { id, name, color, order }] as const];
+  }));
+  const deviceTotals = new Map<string, bigint>();
+  for (const item of snapshot.buckets) {
+    for (const [id, total] of Object.entries(item.deviceTotals)) {
+      deviceTotals.set(id, (deviceTotals.get(id) ?? 0n) + BigInt(total));
+    }
+  }
+  const selectedSegments = selectedBucket ? deviceSegments(selectedBucket, deviceSeries) : [];
   const components = usageComponents(snapshot.total);
   const componentTotal = components.reduce((sum, item) => sum + item.value, 0n);
   const noUsage = BigInt(snapshot.total.total) === 0n && snapshot.groups.sessions.length === 0;
@@ -651,7 +659,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         </div>
         <p className={`tm-total${exact ? " exact" : ""}`} id="tm-summary-title">{formatTokens(snapshot.total.total, exact)} <span>tokens</span></p>
         <dl className="tm-metrics">
-          {source === "all" && <><div><dt><i className="tm-dot tm-codex" />Codex</dt><dd>{formatTokens(snapshot.buckets.reduce((sum, item) => sum + BigInt(item.sourceUsage.codex?.total ?? "0"), 0n), exact)}</dd></div><div><dt><i className="tm-dot tm-claude" />Claude Code</dt><dd>{formatTokens(snapshot.buckets.reduce((sum, item) => sum + BigInt(item.sourceUsage.claude?.total ?? "0"), 0n), exact)}</dd></div></>}
+          {Array.from(deviceSeries.values(), (item) => <div key={item.id}><dt><i className="tm-dot" style={{ backgroundColor: item.color }} />{item.name}</dt><dd>{formatTokens(deviceTotals.get(item.id) ?? 0n, exact)}</dd></div>)}
           <div><dt>Sessions</dt><dd>{integer.format(snapshot.sessionCount)}</dd></div>
           {snapshot.settings.syncFolderPath && <div><dt>Devices</dt><dd>{integer.format(snapshot.filterOptions.devices.length)}</dd></div>}
         </dl>
@@ -676,15 +684,15 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
               <div className="tm-y-axis" aria-hidden="true">{[1, .75, .5, .25, 0].map((ratio) => <span style={{ top: `${(1 - ratio) * 100}%` }} key={ratio}>{formatTokens(Math.round(chartMaximum * ratio), exact)}</span>)}</div>
               <div className="tm-chart" aria-label="Token usage over time" onPointerLeave={() => setVisibleBucket(null)}>
                 {snapshot.buckets.map((item, index) => {
-                  const segments = segmentsFor(item, source);
-                  const label = `${formatDate(item.start, true)}, ${formatTokens(item.usage.total, exact)} tokens${segments.map((segment) => `, ${segment.label} ${formatTokens(segment.value, exact)}`).join("")}`;
-                  return <button className={`tm-chart-bar${visibleBucket === index ? " active" : ""}`} style={geometry.style(index)} type="button" aria-label={label} tabIndex={activeBucket === index ? 0 : -1} key={`${String(item.start)}-${index}`} onBlur={() => setVisibleBucket(null)} onFocus={() => { setActiveBucket(index); setVisibleBucket(index); }} onPointerEnter={() => setVisibleBucket(index)} onKeyDown={(event) => moveChartFocus(event, index)}><span className="tm-bar-stack" style={{ height: `${Math.max(2, tokenNumber(item.usage.total) / chartMaximum * 100)}%` }} aria-hidden="true">{segments.map((segment) => <i className={segment.className} style={{ flexGrow: tokenNumber(segment.value) }} key={segment.label} />)}</span></button>;
+                  const segments = deviceSegments(item, deviceSeries);
+                  const label = `${formatDate(item.start, true)}, ${formatTokens(item.usage.total, exact)} tokens${segments.map((segment) => `, ${segment.name} ${formatTokens(segment.value, exact)}`).join("")}`;
+                  return <button className={`tm-chart-bar${visibleBucket === index ? " active" : ""}`} style={geometry.style(index)} type="button" aria-label={label} tabIndex={activeBucket === index ? 0 : -1} key={`${String(item.start)}-${index}`} onBlur={() => setVisibleBucket(null)} onFocus={() => { setActiveBucket(index); setVisibleBucket(index); }} onPointerEnter={() => setVisibleBucket(index)} onKeyDown={(event) => moveChartFocus(event, index)}>{segments.length > 0 && <span className="tm-bar-stack" style={{ height: `${tokenNumber(item.usage.total) / chartMaximum * 100}%` }} aria-hidden="true">{segments.map((segment) => <i style={{ backgroundColor: segment.color, flexGrow: tokenNumber(segment.value) }} key={segment.id} />)}</span>}</button>;
                 })}
               </div>
               <div className="tm-x-axis" aria-hidden="true">{chartLabelIndexes(snapshot.buckets.length).map((index) => <span style={{ left: `${geometry.position(index)}%` }} key={index}>{formatDate(snapshot.buckets[index]?.start, true)}</span>)}</div>
             </div>
-            {selectedBucket && visibleBucket != null && <output className="tm-chart-tooltip" aria-live="polite" style={{ left: `clamp(106px, ${geometry.position(visibleBucket)}%, calc(100% - 106px))` }}><small>{formatDate(selectedBucket.start, true)}</small><strong>{formatTokens(selectedBucket.usage.total, exact)} <em>tokens</em></strong>{selectedSegments.map((segment) => <span key={segment.label}><i className={`tm-dot ${segment.className}`} />{segment.label}<b>{formatTokens(segment.value, exact)}</b></span>)}</output>}
-            <div className="tm-chart-legend" aria-label="Chart legend">{chartLegend(source).map((item) => <span key={item.label}><i className={item.className} />{item.label}</span>)}</div>
+            {selectedBucket && visibleBucket != null && <output className="tm-chart-tooltip" aria-live="polite" style={{ left: `clamp(min(142px, 50%), ${geometry.position(visibleBucket)}%, max(50%, calc(100% - 142px)))` }}><small>{formatDate(selectedBucket.start, true)}</small><strong>{formatTokens(selectedBucket.usage.total, exact)} <em>tokens</em></strong>{selectedSegments.map((segment) => <span key={segment.id}><i className="tm-dot" style={{ backgroundColor: segment.color }} />{segment.name}<b>{formatTokens(segment.value, exact)}</b></span>)}</output>}
+            <div className="tm-chart-legend" aria-label="Chart legend">{Array.from(deviceSeries.values(), (item) => <span key={item.id}><i style={{ backgroundColor: item.color }} />{item.name}</span>)}</div>
           </>}
         </div>
       </section>
@@ -714,7 +722,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         {action.scope === "sources" && <div className={`tm-notice${action.kind === "error" ? " tm-error" : ""}`} role={action.kind === "error" ? "alert" : "status"}>{action.message}</div>}
       </section>
 
-      <footer className="tm-footer"><div>{snapshot.sourceStatuses.map((status) => <span key={status.label}>{status.label} files <b>{integer.format(status.totalFileCount)}</b></span>)}<span>Events <b>{integer.format(snapshot.eventCount)}</b></span>{snapshot.settings.syncFolderPath && <span>Devices <b>{integer.format(snapshot.syncStatus.deviceFileCount)}</b></span>}<span>Errors <b>{integer.format(snapshot.sourceStatuses.reduce((sum, status) => sum + status.parseErrorCount, 0) + snapshot.syncStatus.parseErrorCount)}</b></span></div><span>Scanned {formatDate(snapshot.generatedAt, true)}</span></footer>
+      <footer className="tm-footer"><div>{snapshot.sourceStatuses.map((status) => <span key={status.label}>{status.label} files <b>{integer.format(status.totalFileCount)}</b></span>)}<span>Events <b>{integer.format(snapshot.eventCount)}</b></span>{snapshot.settings.syncFolderPath && <span>Devices <b>{integer.format(snapshot.filterOptions.devices.length)}</b></span>}<span>Errors <b>{integer.format(snapshot.sourceStatuses.reduce((sum, status) => sum + status.parseErrorCount, 0) + snapshot.syncStatus.parseErrorCount)}</b></span></div><span>Scanned {formatDate(snapshot.generatedAt, true)}</span></footer>
     </section>
   );
 }
