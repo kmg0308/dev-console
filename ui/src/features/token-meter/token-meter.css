@@ -70,7 +70,7 @@
 .tm-limits > header { display: flex; align-items: center; gap: 8px; }
 .tm-limits > header > svg { color: var(--tm-accent); }
 .tm-limits > header > span { display: flex; align-items: center; gap: 5px; margin-left: auto; color: var(--tm-tertiary); font-size: 11px; }
-.tm-limit-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 12px; }
+.tm-limit-grid { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin-top: 12px; }
 .tm-limit-grid > div { display: grid; min-width: 0; gap: 7px; padding: 0 18px; border-right: 1px solid var(--tm-subtle); }
 .tm-limit-grid > div:first-child { padding-left: 0; }
 .tm-limit-grid > div:last-child { padding-right: 0; border-right: 0; }
@@ -279,7 +279,7 @@
 
 @media (max-width: 620px) {
   .tm-limits { min-height: 0; }
-  .tm-limit-grid { grid-template-columns: 1fr; }
+  .tm-limit-grid { grid-auto-flow: row; }
   .tm-limit-grid > div, .tm-limit-grid > div:first-child, .tm-limit-grid > div:last-child { padding: 12px 0; border-right: 0; border-bottom: 1px solid var(--tm-subtle); }
   .tm-limit-grid > div:first-child { padding-top: 0; }
   .tm-limit-grid > div:last-child { padding-bottom: 0; border-bottom: 0; }
