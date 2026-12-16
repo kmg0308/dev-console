@@ -38,6 +38,19 @@ pub enum UsageIndexError {
     Cancelled,
 }
 
+impl UsageIndexError {
+    pub fn is_database_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(
+                    error.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Rollup {
     event: TokenEvent,
@@ -496,6 +509,51 @@ mod tests {
         dashboard::DashboardFilters,
         models::{TokenSource, TokenUsage},
     };
+
+    #[test]
+    fn dashboard_read_recovers_after_database_lock_is_released() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.sqlite");
+        let settings = TokenMeterSettings::load_or_import(
+            &directory.path().join("settings.json"),
+            None,
+            "mac",
+        )
+        .unwrap();
+        let cache = TokenEventCache::open_or_create(&path).unwrap();
+        prepare(&cache).unwrap();
+        let snapshot = ScanResult::default();
+        publish(&cache, snapshot.clone(), None, || false).unwrap();
+        drop(cache);
+
+        let mut writer = Connection::open(&path).unwrap();
+        writer
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        let locked = writer
+            .transaction_with_behavior(TransactionBehavior::Exclusive)
+            .unwrap();
+        let request = DashboardRequest {
+            source: TokenSource::All,
+            range: "8h".into(),
+            bucket: "auto".into(),
+            filters: DashboardFilters::default(),
+        };
+        let read_dashboard = || {
+            read(
+                &path,
+                &request,
+                &settings,
+                "Mac",
+                snapshot.scanned_at,
+                &Utc,
+                Weekday::Mon,
+            )
+        };
+        assert!(read_dashboard().unwrap_err().is_database_busy());
+        locked.rollback().unwrap();
+        assert!(read_dashboard().unwrap().is_some());
+    }
 
     #[test]
     fn device_buckets_follow_source_and_device_filters_on_the_wire() {

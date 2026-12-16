@@ -151,7 +151,7 @@ fn isolated_data_directory(
 pub fn token_meter_dashboard(
     state: State<'_, TokenMeterState>,
     request: DashboardRequest,
-) -> Result<DashboardSnapshotDto, String> {
+) -> Result<Option<DashboardSnapshotDto>, String> {
     state.dashboard(&request)
 }
 
@@ -380,7 +380,10 @@ impl TokenMeterState {
         operation(&mut settings)
     }
 
-    fn dashboard(&self, request: &DashboardRequest) -> Result<DashboardSnapshotDto, String> {
+    fn dashboard(
+        &self,
+        request: &DashboardRequest,
+    ) -> Result<Option<DashboardSnapshotDto>, String> {
         let settings = self.load_settings()?;
         let now = Utc::now();
         let first_weekday = current_first_weekday()?;
@@ -392,11 +395,12 @@ impl TokenMeterState {
             now,
             &Local,
             first_weekday,
-        )
-        .map_err(string_error)?;
+        );
         let mut dashboard = match published {
-            Some(value) => value,
-            None => compose_dashboard(
+            Err(error) if error.is_database_busy() => return Ok(None),
+            Err(error) => return Err(string_error(error)),
+            Ok(Some(value)) => value,
+            Ok(None) => compose_dashboard(
                 request,
                 &ScanResult::default(),
                 &settings,
@@ -409,7 +413,7 @@ impl TokenMeterState {
             .map_err(string_error)?,
         };
         dashboard.settings.icloud_sync_folder_path = self.icloud_sync_folder_path();
-        Ok(dashboard.into())
+        Ok(Some(dashboard.into()))
     }
 
     fn collect_usage_if_due(&self) -> Result<(), String> {
@@ -1536,13 +1540,13 @@ mod tests {
             bucket: "auto".into(),
             filters: DashboardFilters::default(),
         };
-        let before = serde_json::to_value(state.dashboard(&request).unwrap()).unwrap();
+        let before = serde_json::to_value(state.dashboard(&request).unwrap().unwrap()).unwrap();
         assert_eq!(before["total"]["total"], "30");
         for _ in 0..2 {
             state
                 .refresh_dashboard_data(&settings, false, true, || false)
                 .unwrap();
-            let after = serde_json::to_value(state.dashboard(&request).unwrap()).unwrap();
+            let after = serde_json::to_value(state.dashboard(&request).unwrap().unwrap()).unwrap();
             assert_eq!(after["total"]["total"], "40");
             let devices = after["filterOptions"]["devices"].as_array().unwrap();
             assert_eq!(devices.len(), 2);
@@ -1582,9 +1586,9 @@ mod tests {
             filters: DashboardFilters::default(),
         };
 
-        assert_eq!(state.dashboard(&request).unwrap().event_count, 1);
+        assert_eq!(state.dashboard(&request).unwrap().unwrap().event_count, 1);
         state.collect_usage().unwrap();
-        let refreshed = state.dashboard(&request).unwrap();
+        let refreshed = state.dashboard(&request).unwrap().unwrap();
         assert_eq!(refreshed.event_count, 2);
     }
 
@@ -1613,7 +1617,7 @@ mod tests {
             filters: DashboardFilters::default(),
         };
 
-        let dashboard = state.dashboard(&request).unwrap();
+        let dashboard = state.dashboard(&request).unwrap().unwrap();
 
         assert_eq!(dashboard.event_count, 0);
         let cache = TokenEventCache::open_or_create(&state.cache_path()).unwrap();
@@ -1627,7 +1631,7 @@ mod tests {
                 .is_none()
         );
         state.collect_usage().unwrap();
-        assert_eq!(state.dashboard(&request).unwrap().event_count, 1);
+        assert_eq!(state.dashboard(&request).unwrap().unwrap().event_count, 1);
     }
 
     #[test]
@@ -1750,12 +1754,12 @@ printf '%s
             filters: DashboardFilters::default(),
         };
 
-        let dashboard = state.dashboard(&request).unwrap();
+        let dashboard = state.dashboard(&request).unwrap().unwrap();
 
         assert_eq!(dashboard.event_count, 0);
 
         state.collect_usage().unwrap();
-        assert_eq!(state.dashboard(&request).unwrap().event_count, 1);
+        assert_eq!(state.dashboard(&request).unwrap().unwrap().event_count, 1);
     }
 
     #[test]
@@ -2173,7 +2177,10 @@ printf '%s
         }))
         .unwrap();
 
-        let dashboard = state.with_lock(|state| state.dashboard(&request)).unwrap();
+        let dashboard = state
+            .with_lock(|state| state.dashboard(&request))
+            .unwrap()
+            .unwrap();
 
         assert_eq!(dashboard.total.total, "0");
         assert_eq!(
