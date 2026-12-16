@@ -498,6 +498,85 @@ mod tests {
     };
 
     #[test]
+    fn device_buckets_follow_source_and_device_filters_on_the_wire() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.sqlite");
+        let settings = TokenMeterSettings::load_or_import(
+            &directory.path().join("settings.json"),
+            None,
+            "mac",
+        )
+        .unwrap();
+        let cache = TokenEventCache::open_or_create(&path).unwrap();
+        prepare(&cache).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
+        let ts = now - Duration::minutes(5);
+        let scan = ScanResult {
+            events: [
+                ("a", "mac", TokenSource::Codex, 9_007_199_254_740_993i64),
+                ("b", "mac", TokenSource::Claude, 20),
+                ("c", "pc", TokenSource::Codex, 30),
+            ]
+            .into_iter()
+            .map(|(id, device, source, total)| {
+                TokenEvent::new(
+                    id,
+                    source,
+                    ts,
+                    device,
+                    device,
+                    "project",
+                    id,
+                    "model",
+                    TokenUsage::new(total, 0, 0, 0, 0, 0, None),
+                    "fixture",
+                )
+            })
+            .collect(),
+            ..ScanResult::default()
+        };
+        publish(&cache, scan, None, || false).unwrap();
+        for (source, device, expected) in [
+            (
+                TokenSource::All,
+                None,
+                serde_json::json!({"mac":"9007199254741013","pc":"30"}),
+            ),
+            (
+                TokenSource::Codex,
+                None,
+                serde_json::json!({"mac":"9007199254740993","pc":"30"}),
+            ),
+            (TokenSource::Claude, None, serde_json::json!({"mac":"20"})),
+            (TokenSource::All, Some("pc"), serde_json::json!({"pc":"30"})),
+        ] {
+            let request = DashboardRequest {
+                source,
+                range: "8h".into(),
+                bucket: "10m".into(),
+                filters: DashboardFilters {
+                    device: device.map(str::to_owned),
+                    ..DashboardFilters::default()
+                },
+            };
+            let result = read(&path, &request, &settings, "Mac", now, &Utc, Weekday::Mon)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.filter_options.devices.len(), 2);
+            let dto = crate::dashboard::DashboardSnapshotDto::from(result);
+            let json = serde_json::to_value(dto).unwrap();
+            let totals: Vec<_> = json["buckets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|bucket| &bucket["deviceTotals"])
+                .filter(|totals| !totals.as_object().unwrap().is_empty())
+                .collect();
+            assert_eq!(totals, [&expected]);
+        }
+    }
+
+    #[test]
     fn minute_hour_and_day_rollups_match_event_totals_and_preserve_exact_edges() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("usage.sqlite");

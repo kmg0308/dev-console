@@ -75,6 +75,7 @@ pub struct DashboardBucket {
     pub end: DateTime<Utc>,
     pub usage: TokenUsage,
     pub source_usage: BTreeMap<TokenSource, TokenUsage>,
+    pub device_totals: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +99,7 @@ pub struct DashboardFilterOptions {
     pub projects: Vec<String>,
     pub models: Vec<String>,
     pub devices: Vec<TokenDeviceMetadata>,
+    pub device_colors: BTreeMap<String, u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -313,6 +315,12 @@ where
         .first()
         .map_or("", |device| device.name.as_str())
         .to_owned();
+    let mut color_settings = settings.clone();
+    color_settings.assign_device_colors(devices.iter().map(|device| device.id.as_str()));
+    let device_colors = devices
+        .iter()
+        .map(|device| (device.id.clone(), color_settings.device_colors[&device.id]))
+        .collect();
     let mut source_statuses = scan.source_statuses.clone();
     source_statuses.sort_by(|left, right| {
         left.source
@@ -344,6 +352,7 @@ where
             projects: projects_options,
             models: models_options,
             devices: std::mem::take(devices),
+            device_colors,
         },
         source_statuses,
         sync_status: scan.sync_status.clone(),
@@ -453,6 +462,7 @@ where
                     end,
                     usage: item.usage,
                     source_usage: item.source_usage,
+                    device_totals: item.device_totals,
                 })
         })
         .collect()
@@ -553,7 +563,7 @@ pub(crate) fn device_options(
             .or_insert_with(|| event.device_name.clone());
     }
     devices.remove(&settings.local_device_id);
-    std::iter::once(TokenDeviceMetadata::new(
+    let mut devices: Vec<_> = std::iter::once(TokenDeviceMetadata::new(
         &settings.local_device_id,
         local_device_name,
     ))
@@ -562,7 +572,26 @@ pub(crate) fn device_options(
             .into_iter()
             .map(|(id, name)| TokenDeviceMetadata::new(id, name)),
     )
-    .collect()
+    .collect();
+    let mut names = BTreeMap::new();
+    let mut prefixes = BTreeMap::new();
+    for device in &devices {
+        *names.entry(device.name.clone()).or_insert(0) += 1;
+        let prefix: String = device.id.chars().take(8).collect();
+        *prefixes.entry(prefix).or_insert(0) += 1;
+    }
+    for device in &mut devices {
+        if names[&device.name] > 1 {
+            let prefix: String = device.id.chars().take(8).collect();
+            let suffix = if prefixes[&prefix] > 1 {
+                &device.id
+            } else {
+                &prefix
+            };
+            device.name = format!("{} ({suffix})", device.name);
+        }
+    }
+    devices
 }
 
 fn change_percent(current: i64, previous: i64) -> Option<f64> {
@@ -656,6 +685,7 @@ pub struct DashboardBucketDto {
     pub end: DateTime<Utc>,
     pub usage: WireTokenUsage,
     pub source_usage: BTreeMap<TokenSource, WireTokenUsage>,
+    pub device_totals: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -719,6 +749,11 @@ impl From<DashboardBucket> for DashboardBucketDto {
             start: bucket.start,
             end: bucket.end,
             usage: bucket.usage.into(),
+            device_totals: bucket
+                .device_totals
+                .into_iter()
+                .map(|(id, total)| (id, total.to_string()))
+                .collect(),
             source_usage: bucket
                 .source_usage
                 .into_iter()
@@ -786,6 +821,7 @@ mod tests {
             schema_version: SETTINGS_SCHEMA_VERSION,
             show_full_token_numbers: false,
             local_device_id: "local".into(),
+            device_colors: BTreeMap::new(),
             sync_folder_path: None,
             codex_home: None,
             claude_projects_path: None,
@@ -973,6 +1009,7 @@ mod tests {
                 projects: vec![],
                 models: vec![],
                 devices: vec![],
+                device_colors: BTreeMap::new(),
             },
             source_statuses: vec![],
             sync_status: SyncFolderStatus::default(),

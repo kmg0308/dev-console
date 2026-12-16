@@ -45,6 +45,54 @@ impl<'a> TokenSyncStore<'a> {
         ))
     }
 
+    pub fn migrate_legacy_local_device(
+        &self,
+        previous_id: &str,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<bool, crate::cache::CacheError> {
+        let Some(cache) = self.cache else {
+            return Ok(false);
+        };
+        if previous_id == self.local_device.id {
+            return Ok(false);
+        }
+        let events = cache.legacy_local_events(previous_id)?;
+        if events.is_empty() || is_cancelled() {
+            return Ok(false);
+        }
+        let legacy_file = format!("{}.jsonl", safe_device_file_name(previous_id));
+        let own_path = self.local_ledger_path();
+        let Ok(paths) = verified_direct_ledger_paths(&self.folder.join("devices")) else {
+            return Ok(false);
+        };
+        // A separately published ledger is ambiguous. Keep its identity intact.
+        if paths.iter().any(|path| {
+            path.file_name()
+                .is_some_and(|name| name == legacy_file.as_str())
+        }) || !paths.contains(&own_path)
+        {
+            return Ok(false);
+        }
+        let Ok(ledger) = crate::sync::read_ledger_cancelable(&own_path, 0, &is_cancelled) else {
+            return Ok(false);
+        };
+        if ledger.parse_error_count != 0
+            || ledger
+                .records
+                .iter()
+                .any(|record| record.device_id != self.local_device.id)
+        {
+            return Ok(false);
+        }
+        cache.migrate_local_device(
+            previous_id,
+            &self.local_device,
+            events,
+            &ledger.records,
+            is_cancelled,
+        )
+    }
+
     pub fn cached_outcome(&self, imported_after: Option<DateTime<Utc>>) -> Option<SyncOutcome> {
         let path = self.folder.to_string_lossy().into_owned();
         if !self.folder.exists() {
@@ -171,7 +219,10 @@ impl<'a> TokenSyncStore<'a> {
         is_cancelled: &mut impl FnMut() -> bool,
     ) -> Result<usize, crate::sync::SyncError> {
         let mut records = Vec::with_capacity(events.len());
-        for event in events {
+        for event in events
+            .iter()
+            .filter(|event| event.device_id == self.local_device.id)
+        {
             if is_cancelled() {
                 return Ok(0);
             }

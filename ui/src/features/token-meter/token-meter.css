@@ -156,7 +156,7 @@
 .tm-shell select, .tm-shell input[type="text"], .tm-shell input[type="number"] { min-height: 34px; padding: 6px 9px; border: 1px solid var(--tm-border); border-radius: 8px; color: var(--tm-text); background: var(--tm-control); }
 .tm-shell input[type="number"] { width: 76px; }
 
-.tm-chart-card { position: relative; height: 280px; padding: 16px; box-sizing: border-box; border: 1px solid var(--tm-border); border-radius: 8px; background: var(--tm-elevated); }
+.tm-chart-card { position: relative; min-height: 280px; padding: 16px; box-sizing: border-box; border: 1px solid var(--tm-border); border-radius: 8px; background: var(--tm-elevated); }
 .tm-chart-layout { display: grid; grid-template-columns: 62px minmax(0, 1fr); grid-template-rows: 182px 28px; }
 .tm-chart-layout.exact { grid-template-columns: 104px minmax(0, 1fr); }
 .tm-y-axis { position: relative; grid-row: 1; color: var(--tm-tertiary); font-size: 10px; font-variant-numeric: tabular-nums; }
@@ -172,18 +172,16 @@
 .tm-x-axis span { position: absolute; top: 9px; max-width: 92px; overflow: hidden; transform: translateX(-50%); text-overflow: ellipsis; white-space: nowrap; }
 .tm-x-axis span:first-child { transform: none; }
 .tm-x-axis span:last-child { transform: translateX(-100%); }
-.tm-chart-tooltip { position: absolute; z-index: 2; top: 12px; display: grid; width: 196px; gap: 6px; padding: 9px 10px; transform: translateX(-50%); border: 1px solid var(--tm-border); border-radius: 10px; color: var(--tm-secondary); background: var(--tm-elevated); font-size: 11px; pointer-events: none; }
+.tm-chart-tooltip { position: absolute; z-index: 2; top: 12px; display: grid; box-sizing: border-box; width: min(260px, calc(100% - 24px)); gap: 6px; padding: 9px 10px; transform: translateX(-50%); border: 1px solid var(--tm-border); border-radius: 10px; color: var(--tm-secondary); background: var(--tm-elevated); font-size: 11px; pointer-events: none; }
 .tm-chart-tooltip small { font-size: 11px; }
 .tm-chart-tooltip > strong { color: var(--tm-text); font-size: 17px; font-variant-numeric: tabular-nums; }
 .tm-chart-tooltip em { color: var(--tm-secondary); font-size: 10px; font-style: normal; font-weight: 400; }
-.tm-chart-tooltip > span { display: flex; align-items: center; }
+.tm-chart-tooltip > span { display: flex; align-items: baseline; gap: 4px; overflow-wrap: anywhere; }
 .tm-chart-tooltip b { margin-left: auto; color: var(--tm-text); font-weight: 400; font-variant-numeric: tabular-nums; }
 .tm-chart-legend { display: flex; flex-wrap: wrap; gap: 10px; padding-top: 10px; }
-.tm-chart-legend span { display: flex; height: 24px; align-items: center; gap: 6px; padding: 0 8px; border: 1px solid var(--tm-subtle); border-radius: 8px; color: var(--tm-secondary); background: var(--tm-control); font-size: 11px; }
-.tm-chart-legend i, .tm-breakdown-legend i { width: 12px; height: 8px; border-radius: 2px; }
+.tm-chart-legend span { display: flex; min-height: 24px; overflow-wrap: anywhere; align-items: center; gap: 6px; padding: 3px 8px; border: 1px solid var(--tm-subtle); border-radius: 8px; color: var(--tm-secondary); background: var(--tm-control); font-size: 11px; }
+.tm-chart-legend i, .tm-breakdown-legend i { flex: none; width: 12px; height: 8px; border-radius: 2px; }
 
-.tm-codex { background: #63b8ff; }
-.tm-claude { background: #ff8f40; }
 .tm-all { background: #949ead; }
 .tm-input { background: #63b8ff; }
 .tm-cache { background: #4ddbb8; }
@@ -288,7 +286,6 @@
 }
 
 @media (max-width: 520px) {
-  .tm-chart-tooltip { width: 174px; }
   .tm-update-banner { flex-wrap: wrap; }
   .tm-update-banner p { min-width: calc(100% - 30px); }
 }
