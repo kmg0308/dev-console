@@ -340,7 +340,9 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const [device, setDevice] = useState("");
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>();
   const [loading, setLoading] = useState(true);
+  const [waitingForDatabase, setWaitingForDatabase] = useState(false);
   const [loadError, setLoadError] = useState<string>();
+  const [collectionError, setCollectionError] = useState<string>();
   const [accountError, setAccountError] = useState<string>();
   const [reload, setReload] = useState(0);
   const [collecting, setCollecting] = useState(false);
@@ -369,13 +371,13 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
     }
     collectionInFlight.current = true;
     setCollecting(true);
-    setLoadError(undefined);
+    setCollectionError(undefined);
     try {
       await invoke<boolean>("token_meter_collect_usage");
       setReload((value) => value + 1);
     } catch (reason) {
       const message = errorMessage(reason);
-      if (message !== "TokenMeter refresh was cancelled.") setLoadError(message);
+      if (message !== "TokenMeter refresh was cancelled.") setCollectionError(message);
     } finally {
       collectionInFlight.current = false;
       setCollecting(false);
@@ -388,6 +390,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
 
   useEffect(() => {
     let stale = false;
+    let retry: number | undefined;
     const request: DashboardRequest = {
       source,
       range,
@@ -398,9 +401,17 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         ...(device ? { device } : {}),
       },
     };
-    invoke<DashboardSnapshot>("token_meter_dashboard", { request })
-      .then((value) => {
+    setLoading(true);
+    async function readDashboard() {
+      try {
+        const value = await invoke<DashboardSnapshot | null>("token_meter_dashboard", { request });
         if (stale) return;
+        if (value === null) {
+          setWaitingForDatabase(true);
+          retry = window.setTimeout(() => void readDashboard(), 500);
+          return;
+        }
+        setLoadError(undefined);
         setSnapshot(value);
         setProject(value.selection.filters.project ?? "");
         setModel(value.selection.filters.model ?? "");
@@ -420,23 +431,29 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
             codexExecutablePath: value.settings.codexExecutablePath ?? "",
           });
         }
-      })
-      .catch((reason: unknown) => {
-        if (!stale) setLoadError(errorMessage(reason));
-      })
-      .finally(() => {
-        if (!stale) setLoading(false);
-      });
-    return () => { stale = true; };
+      } catch (reason) {
+        if (stale) return;
+        setLoadError(errorMessage(reason));
+      }
+      setWaitingForDatabase(false);
+      setLoading(false);
+    }
+    void readDashboard();
+    return () => {
+      stale = true;
+      window.clearTimeout(retry);
+    };
   }, [source, range, bucket, project, model, device, reload]);
 
+  const hasSnapshot = snapshot !== undefined;
   useEffect(() => {
+    if (!hasSnapshot) return;
     if (!collectionInFlight.current) void refreshDashboard();
     const refreshTimer = window.setInterval(() => {
       if (document.visibilityState === "visible" && !collectionInFlight.current) void refreshDashboard();
     }, 60_000);
     return () => window.clearInterval(refreshTimer);
-  }, [refreshDashboard]);
+  }, [hasSnapshot, refreshDashboard]);
 
   useEffect(() => {
     let stale = false;
@@ -585,7 +602,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   }
 
   if (!snapshot && loading) {
-    return <section className="tm-shell" aria-labelledby="token-meter-title" aria-busy="true"><p className="tm-state">Loading TokenMeter data…</p></section>;
+    return <section className="tm-shell" aria-busy="true"><p className="tm-state" role="status">{waitingForDatabase ? "Waiting for TokenMeter’s database…" : "Loading TokenMeter data…"}</p></section>;
   }
 
   if (!snapshot) {
@@ -594,13 +611,14 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         <div className="tm-state tm-error" role="alert">
           <h2 id="token-meter-title">TokenMeter data could not be loaded</h2>
           <p>{loadError || "The dashboard command returned no data."}</p>
-          <button className="tm-button" type="button" onClick={refreshDashboard}>Try Again</button>
+          <button className="tm-button" type="button" onClick={() => setReload((value) => value + 1)}>Try Again</button>
         </div>
       </section>
     );
   }
 
   const previous = snapshot.previousTotal.total;
+  const refreshError = loadError ?? collectionError;
   const change = snapshot.changePercent;
   const chartMaximum = niceMaximum(Math.max(1, ...snapshot.buckets.map((item) => tokenNumber(item.usage.total))));
   const selectedBucket = visibleBucket == null ? undefined : snapshot.buckets[visibleBucket];
@@ -655,7 +673,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
       <section className="tm-card tm-summary" aria-labelledby="tm-summary-title">
         <div className="tm-section-heading">
           <div className="tm-summary-context"><span className="tm-compact-pill"><Clock weight="bold" />{range}</span>{snapshot.settings.syncFolderPath && <label className="tm-select-control"><Monitor weight="bold" /><span className="tm-sr-only">Device</span><select value={device} onChange={(event) => setDevice(event.target.value)}><option value="">All Devices</option>{snapshot.filterOptions.devices.map((value) => <option value={value.id} key={value.id}>{value.name}</option>)}</select><CaretDown className="tm-select-chevron" weight="bold" /></label>}</div>
-          <div className="tm-summary-actions"><button className={`tm-icon-button tm-compact-icon${exact ? " selected" : ""}`} type="button" aria-label="Show exact token counts with separators" aria-pressed={exact} onClick={() => void saveExactNumbers(!exact)}><NumberCircleZero weight={exact ? "fill" : "bold"} /></button>{collecting && <span className="tm-scanning"><ArrowsClockwise className="tm-spin" weight="bold" />Scanning</span>}</div>
+          <div className="tm-summary-actions"><button className={`tm-icon-button tm-compact-icon${exact ? " selected" : ""}`} type="button" aria-label="Show exact token counts with separators" aria-pressed={exact} onClick={() => void saveExactNumbers(!exact)}><NumberCircleZero weight={exact ? "fill" : "bold"} /></button>{(collecting || waitingForDatabase) && <span className="tm-scanning" role="status"><ArrowsClockwise className="tm-spin" weight="bold" />{waitingForDatabase ? "Waiting for database" : "Scanning"}</span>}</div>
         </div>
         <p className={`tm-total${exact ? " exact" : ""}`} id="tm-summary-title">{formatTokens(snapshot.total.total, exact)} <span>tokens</span></p>
         <dl className="tm-metrics">
@@ -666,7 +684,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         <dl className="tm-metrics tm-comparison"><div><dt>Previous</dt><dd>{formatTokens(previous, exact)}</dd></div><div><dt>Change</dt><dd className={change != null && change > 0 ? "tm-warning" : change != null && change < 0 ? "tm-positive" : ""}>{change == null ? (BigInt(snapshot.total.total) > 0n && previous === "0" ? "New" : "0%") : `${change > 0 ? "+" : ""}${Math.round(change)}%`}</dd></div></dl>
       </section>
 
-      {loadError && <div className="tm-notice tm-error" role="alert"><Warning weight="bold" /><div><strong>Refresh failed.</strong> {loadError}</div></div>}
+      {refreshError && <div className="tm-notice tm-error" role="alert"><Warning weight="bold" /><div><strong>Refresh failed.</strong> {refreshError}</div></div>}
       {noUsage && <div className="tm-notice" role="status"><SlidersHorizontal weight="bold" /><div><strong>No matching usage.</strong> Change the source, time range, or filters, or check the data sources below.</div></div>}
 
       <section className="tm-section tm-usage-section" aria-labelledby="tm-usage-title">
