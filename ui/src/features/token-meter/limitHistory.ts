@@ -1,7 +1,7 @@
 export type WeeklyHistorySample = {
   fetchedAt: string;
   usedPercent: number;
-  resetsAt: string;
+  resetsAt?: string | null;
 };
 
 export type HistoryInterval = { start: number; end: number };
@@ -59,10 +59,12 @@ export function historyPaths(samples: WeeklyHistorySample[], interval: HistoryIn
     if (!(timestamp >= interval.start && timestamp <= interval.end) || !Number.isFinite(sample.usedPercent)) continue;
     const x = (timestamp - interval.start) / duration * 1_000;
     const y = historyY(remainingLimitPercent(sample.usedPercent));
-    const resetsAt = Date.parse(sample.resetsAt);
+    const resetsAt = sample.resetsAt ? Date.parse(sample.resetsAt) : Infinity;
     const sameCycle = previous && timestamp < Math.min(previous.resetsAt, resetsAt)
-      && (previous.resetsAt === resetsAt
-        || (Math.abs(previous.resetsAt - resetsAt) <= 2_000 && sample.usedPercent >= previous.usedPercent));
+      && (!Number.isFinite(resetsAt) || !Number.isFinite(previous.resetsAt)
+        ? sample.usedPercent >= previous.usedPercent
+        : previous.resetsAt === resetsAt
+          || (Math.abs(previous.resetsAt - resetsAt) <= 2_000 && sample.usedPercent >= previous.usedPercent));
     if (previous && sameCycle && timestamp - previous.timestamp <= 3 * HISTORY_MINUTE) {
       segment += ` L ${x} ${y}`;
       segmentPoints++;
@@ -126,6 +128,10 @@ if (nodeProcess?.argv[1]?.replace(/\\/g, "/").endsWith("/limitHistory.ts")) {
   const recordedAt = Date.parse(samples[1].fetchedAt);
   check(nearestHistorySample(samples, recordedAt, { start: recordedAt, end: recordedAt + HISTORY_MINUTE }) === samples[1], "include the range start");
   check(nearestHistorySample(samples, recordedAt, { start: recordedAt - HISTORY_MINUTE, end: recordedAt }) === samples[1], "include the range end");
+
+  const noReset = samples.slice(0, 2).map((sample) => ({ ...sample, resetsAt: null }));
+  check(historyPaths(noReset, interval).line.includes(" L "), "connect samples when no reset time is reported");
+  check(!historyPaths([{ ...noReset[0], usedPercent: 50 }, noReset[1]], interval).line.includes(" L "), "keep a break when usage drops without a reset time");
 
   const paths = historyPaths(samples, interval);
   check(paths.line === "M 25 2 L 225 46 M 825 90 h .01 M 925 2 h .01", "remaining capacity falls with use and returns to the top after a reset");

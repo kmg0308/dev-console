@@ -5,7 +5,8 @@ use chrono::{DateTime, Utc};
 
 use crate::CACHE_PARSER_VERSION;
 use crate::cache::{FileSnapshot, OriginKind, TokenEventCache};
-use crate::models::{SyncFolderStatus, TokenDeviceMetadata, TokenEvent};
+use crate::limit_sync::{DeviceLimits, SharedLimitAccount};
+use crate::models::{SyncFolderStatus, TokenDeviceMetadata, TokenEvent, TokenSource};
 use crate::sync::{
     LedgerRead, SyncLedgerRecord, dataless_ledger_snapshot, read_ledger_cancelable,
     requires_local_ledger_replacement_cancelable, safe_device_file_name,
@@ -36,6 +37,22 @@ impl<'a> TokenSyncStore<'a> {
     pub fn with_cache(mut self, cache: &'a TokenEventCache) -> Self {
         self.cache = Some(cache);
         self
+    }
+
+    pub fn publish_limits(
+        &self,
+        accounts: Vec<SharedLimitAccount>,
+    ) -> Result<(), crate::sync::SyncError> {
+        DeviceLimits::new(
+            self.local_device.id.clone(),
+            self.local_device.name.clone(),
+            accounts,
+        )
+        .publish(&self.folder)
+    }
+
+    pub fn remote_limits(&self, now: DateTime<Utc>) -> Vec<DeviceLimits> {
+        DeviceLimits::read_remote(&self.folder, &self.local_device.id, now, self.cache)
     }
 
     pub fn local_ledger_path(&self) -> PathBuf {
@@ -226,7 +243,7 @@ impl<'a> TokenSyncStore<'a> {
             if is_cancelled() {
                 return Ok(0);
             }
-            records.push(SyncLedgerRecord::v2(
+            let mut record = SyncLedgerRecord::v2(
                 self.local_device.id.clone(),
                 self.local_device.name.clone(),
                 event.id.clone(),
@@ -236,7 +253,9 @@ impl<'a> TokenSyncStore<'a> {
                 &event.project_path,
                 &event.session_id,
                 event.usage,
-            ));
+            );
+            record.account_id.clone_from(&event.account_id);
+            records.push(record);
         }
         if is_cancelled() {
             return Ok(0);
@@ -326,8 +345,19 @@ pub fn merge_local_and_sync(
 ) -> Vec<TokenEvent> {
     let mut events = std::collections::BTreeMap::new();
     for event in local_events.into_iter().chain(sync_events) {
-        let key = (event.device_id.clone(), event.id.clone());
+        let key = (
+            if event.source == TokenSource::Antigravity {
+                ""
+            } else {
+                &event.device_id
+            }
+            .to_owned(),
+            event.id.clone(),
+        );
         let replace = events.get(&key).is_none_or(|existing: &TokenEvent| {
+            if event.source == TokenSource::Antigravity && event.device_id != existing.device_id {
+                return event.device_id < existing.device_id;
+            }
             has_local_details(&event) || !has_local_details(existing)
         });
         if replace {
@@ -703,6 +733,7 @@ fn record_event(record: SyncLedgerRecord) -> TokenEvent {
         record.usage,
         raw_path,
     )
+    .with_account(record.account_id)
 }
 
 #[cfg(test)]
@@ -755,6 +786,32 @@ mod tests {
             folder,
             TokenDeviceMetadata::new(device, format!("{device} name")),
         )
+    }
+
+    #[test]
+    fn antigravity_v2_round_trip_keeps_account_and_deduplicates_device_copies() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut windows = event("win", "same-step", 3, "/private/log");
+        windows.source = TokenSource::Antigravity;
+        windows.account_id = Some("work".into());
+        store(folder.path(), "win").synchronize(
+            std::slice::from_ref(&windows),
+            false,
+            None,
+            || false,
+        );
+        let local = store(folder.path(), "mac");
+        let outcome = local.synchronize(&[], false, None, || false);
+        assert_eq!(outcome.status.parse_error_count, 0);
+        assert_eq!(outcome.events[0].account_id.as_deref(), Some("work"));
+        let ledger = read_ledger(&store(folder.path(), "win").local_ledger_path(), None).unwrap();
+        assert_eq!(ledger.records[0].schema_version, 2);
+        assert_eq!(ledger.records[0].source, TokenSource::Antigravity);
+        let mut mac = windows.clone();
+        mac.device_id = "mac".into();
+        let merged = merge_local_and_sync([mac], outcome.events);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].device_id, "mac");
     }
 
     #[test]

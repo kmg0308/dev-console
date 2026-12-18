@@ -290,6 +290,24 @@ fn main() {
         #[cfg(feature = "token-meter")]
         token_meter::token_meter_refresh_account,
         #[cfg(feature = "token-meter")]
+        token_meter::providers::token_meter_provider_accounts,
+        #[cfg(feature = "token-meter")]
+        token_meter::providers::token_meter_select_account,
+        #[cfg(feature = "token-meter")]
+        token_meter::providers::token_meter_add_account,
+        #[cfg(feature = "token-meter")]
+        token_meter::providers::token_meter_login_account,
+        #[cfg(feature = "token-meter")]
+        token_meter::providers::token_meter_cancel_account_login,
+        #[cfg(feature = "token-meter")]
+        token_meter::providers::token_meter_set_antigravity_active_login,
+        #[cfg(feature = "token-meter")]
+        token_meter::providers::token_meter_rename_account,
+        #[cfg(feature = "token-meter")]
+        token_meter::providers::token_meter_set_account_sync_key,
+        #[cfg(feature = "token-meter")]
+        token_meter::providers::token_meter_remove_account,
+        #[cfg(feature = "token-meter")]
         token_meter::token_meter_cancel_dashboard_refresh,
         #[cfg(feature = "token-meter")]
         token_meter::token_meter_rebuild_cache,

@@ -56,9 +56,17 @@ pub(super) fn collect_enabled(state: &TokenMeterState) -> Result<(), String> {
     if !state.background_enabled() {
         return Ok(());
     }
-    // Sample before scanning so a large initial import cannot delay this observation.
-    let account_result = state.sample_account(true);
-    let scan_result = state.collect_usage_if_due();
+    // Start sampling alongside the scan so an initial import cannot delay quota readings.
+    let (account_result, scan_result) = std::thread::scope(|scope| {
+        let accounts = scope.spawn(|| state.sample_providers(None, true));
+        let scan = state.collect_usage_if_due();
+        (
+            accounts
+                .join()
+                .unwrap_or_else(|_| Err("Account sampling failed.".into())),
+            scan,
+        )
+    });
     account_result?;
     scan_result
 }

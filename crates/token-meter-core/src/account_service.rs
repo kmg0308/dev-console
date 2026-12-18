@@ -1,4 +1,9 @@
-use crate::account::{CodexAccountUsage, CodexAccountUsageError, parse_rate_limits_response};
+use crate::account::{
+    CodexAccountIdentity, CodexAccountUsage, CodexAccountUsageError, parse_rate_limits_response,
+};
+#[cfg(windows)]
+use crate::process_util::regular_non_reparse;
+use crate::process_util::{ProcessTree, prepare_path, run_cli};
 use chrono::Utc;
 use serde::Deserialize;
 #[cfg(target_os = "macos")]
@@ -27,7 +32,7 @@ const INITIALIZE: &[u8] = concat!(
 )
 .as_bytes();
 const READ_RATE_LIMITS: &[u8] =
-    b"{\"method\":\"initialized\"}\n{\"method\":\"account/rateLimits/read\",\"id\":2}\n";
+    b"{\"method\":\"initialized\"}\n{\"method\":\"account/rateLimits/read\",\"id\":2}\n{\"method\":\"account/read\",\"id\":3,\"params\":{\"refreshToken\":false}}\n";
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PROCESS_EXIT_GRACE: Duration = Duration::from_millis(100);
@@ -54,6 +59,19 @@ pub fn fetch_codex_account_usage(
     configured_executable: Option<&OsStr>,
     timeout: Duration,
 ) -> Result<CodexAccountUsage, CodexAccountUsageServiceError> {
+    fetch_codex_profile(configured_executable, None, timeout)?.usage
+}
+
+pub struct CodexProfileStatus {
+    pub identity: Option<CodexAccountIdentity>,
+    pub usage: Result<CodexAccountUsage, CodexAccountUsageServiceError>,
+}
+
+pub fn fetch_codex_profile(
+    configured_executable: Option<&OsStr>,
+    codex_home: Option<&Path>,
+    timeout: Duration,
+) -> Result<CodexProfileStatus, CodexAccountUsageServiceError> {
     let executable = account_executable(configured_executable)?;
     let mut command = Command::new(&executable);
     command
@@ -61,29 +79,18 @@ pub fn fetch_codex_account_usage(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "macos")]
-    if let Some(directory) = executable.parent() {
-        // GUI apps lack the shell PATH that npm Codex wrappers use to find node.
-        let existing = env::var_os("PATH").unwrap_or_default();
-        if let Ok(path) = env::join_paths(
-            std::iter::once(directory.to_path_buf())
-                .chain(env::split_paths(&existing).filter(|path| !path.as_os_str().is_empty())),
-        ) {
-            command.env("PATH", path);
-        }
+    prepare_path(&mut command, &executable);
+    if let Some(home) = codex_home {
+        command
+            .env("CODEX_HOME", home)
+            .env_remove("CODEX_ACCESS_TOKEN");
     }
 
-    let tree = ProcessTree::prepare(&mut command)
-        .map_err(|_| CodexAccountUsageServiceError::LaunchFailed)?;
-    let mut child = command.spawn().map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => CodexAccountUsageServiceError::ExecutableNotFound,
-        _ => CodexAccountUsageServiceError::LaunchFailed,
-    })?;
-    if tree.attach(&child).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(CodexAccountUsageServiceError::LaunchFailed);
-    }
+    let (tree, mut child) =
+        ProcessTree::spawn(&mut command).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => CodexAccountUsageServiceError::ExecutableNotFound,
+            _ => CodexAccountUsageServiceError::LaunchFailed,
+        })?;
     let mut stdin = child
         .stdin
         .take()
@@ -113,11 +120,35 @@ pub fn fetch_codex_account_usage(
     result
 }
 
+pub fn login_codex_account(
+    executable: Option<&OsStr>,
+    home: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    let executable = account_executable(executable).map_err(|error| error.to_string())?;
+    let (status, _) = run_cli(
+        &executable,
+        &["login"],
+        Some(("CODEX_HOME", home)),
+        Duration::from_secs(300),
+        cancelled,
+    )?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Codex login failed.".into())
+    }
+}
+
 fn account_executable(
     configured: Option<&OsStr>,
 ) -> Result<PathBuf, CodexAccountUsageServiceError> {
     if let Some(configured) = configured {
         let path = Path::new(configured);
+        #[cfg(windows)]
+        if !regular_non_reparse(path) {
+            return Err(CodexAccountUsageServiceError::ExecutableNotFound);
+        }
         return path
             .is_absolute()
             .then(|| path.to_owned())
@@ -184,22 +215,8 @@ fn resolve_macos_account_executable_from(
 
 #[cfg(target_os = "windows")]
 fn resolve_windows_account_executable() -> Result<PathBuf, CodexAccountUsageServiceError> {
-    let extensions = env::var_os("PATHEXT")
-        .map(|extensions| extensions.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ".EXE;.CMD;.BAT".to_owned());
-
-    if let Some(path) = env::var_os("PATH") {
-        for directory in env::split_paths(&path).filter(|directory| directory.is_absolute()) {
-            for extension in extensions.split(';').filter_map(account_extension) {
-                let candidate = directory.join(format!("codex.{extension}"));
-                if regular_non_reparse(&candidate)
-                    && let Ok(candidate) = fs::canonicalize(candidate)
-                    && regular_non_reparse(&candidate)
-                {
-                    return Ok(candidate);
-                }
-            }
-        }
+    if let Some(candidate) = crate::process_util::windows_path_executable("codex") {
+        return Ok(candidate);
     }
 
     if let Some(candidate) = resolve_bundled_windows_codex() {
@@ -253,49 +270,40 @@ fn resolve_bundled_windows_codex() -> Option<PathBuf> {
     })
 }
 
-#[cfg(target_os = "windows")]
-fn account_extension(extension: &str) -> Option<&'static str> {
-    match extension
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "exe" => Some("exe"),
-        "cmd" => Some("cmd"),
-        "bat" => Some("bat"),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn regular_non_reparse(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    fs::symlink_metadata(path).is_ok_and(|metadata| {
-        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-    })
-}
-
 fn exchange(
     child: &mut Child,
     stdin: &mut impl Write,
     lines: &mpsc::Receiver<Result<Vec<u8>, io::Error>>,
     timeout: Duration,
-) -> Result<CodexAccountUsage, CodexAccountUsageServiceError> {
+) -> Result<CodexProfileStatus, CodexAccountUsageServiceError> {
     stdin
         .write_all(INITIALIZE)
         .and_then(|_| stdin.flush())
         .map_err(|_| closed(child))?;
     let started = Instant::now();
     let mut initialized = false;
+    let mut usage = None;
+    let mut identity = None;
+    let mut identity_received = false;
+    let mut identity_deadline = None;
     let mut successful_exit_deadline: Option<Instant> = None;
 
     loop {
+        if (identity_received
+            || identity_deadline.is_some_and(|deadline| Instant::now() >= deadline))
+            && let Some(usage) = usage.take()
+        {
+            return Ok(CodexProfileStatus { identity, usage });
+        }
         let remaining = timeout
             .checked_sub(started.elapsed())
+            .or_else(|| usage.as_ref().map(|_| Duration::ZERO))
             .ok_or(CodexAccountUsageServiceError::TimedOut)?;
+        if remaining.is_zero()
+            && let Some(usage) = usage
+        {
+            return Ok(CodexProfileStatus { identity, usage });
+        }
         let mut wait = remaining.min(PROCESS_POLL_INTERVAL);
         if let Some(deadline) = successful_exit_deadline {
             let drain_remaining = deadline
@@ -306,7 +314,10 @@ fn exchange(
         let line = match lines.recv_timeout(wait) {
             Ok(Ok(line)) => line,
             Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(closed(child));
+                return usage.map_or_else(
+                    || Err(closed(child)),
+                    |usage| Ok(CodexProfileStatus { identity, usage }),
+                );
             }
             Err(mpsc::RecvTimeoutError::Timeout) if successful_exit_deadline.is_some() => continue,
             Err(mpsc::RecvTimeoutError::Timeout) => match child.try_wait() {
@@ -335,7 +346,16 @@ fn exchange(
                 initialized = true;
             }
             Some(2) if initialized => {
-                return parse_rate_limits_response(&line, Utc::now()).map_err(Into::into);
+                usage = Some(parse_rate_limits_response(&line, Utc::now()).map_err(Into::into));
+                identity_deadline = Some(Instant::now() + PROCESS_EXIT_GRACE);
+            }
+            Some(3) if initialized => {
+                identity_received = true;
+                identity = serde_json::from_slice::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|value| {
+                        serde_json::from_value(value["result"]["account"].clone()).ok()
+                    });
             }
             _ => {}
         }
@@ -524,151 +544,6 @@ fn failed(status: ExitStatus) -> CodexAccountUsageServiceError {
     CodexAccountUsageServiceError::ProcessFailed(status.code())
 }
 
-#[cfg(unix)]
-struct ProcessTree;
-
-#[cfg(unix)]
-impl ProcessTree {
-    fn prepare(command: &mut Command) -> io::Result<Self> {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-        Ok(Self)
-    }
-
-    fn attach(&self, _child: &Child) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn terminate(&self, child: &mut Child) {
-        let group = i32::try_from(child.id())
-            .ok()
-            .and_then(|pid| pid.checked_neg());
-        if group.is_none_or(|group| unsafe { libc::kill(group, libc::SIGKILL) } != 0) {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-    }
-}
-
-#[cfg(windows)]
-struct ProcessTree(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl ProcessTree {
-    fn prepare(command: &mut Command) -> io::Result<Self> {
-        use std::ffi::c_void;
-        use std::mem::size_of;
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::JobObjects::{
-            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
-        };
-        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
-
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if unsafe {
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                &limits as *const _ as *const c_void,
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        } == 0
-        {
-            let error = io::Error::last_os_error();
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
-            return Err(error);
-        }
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        Ok(Self(job))
-    }
-
-    fn attach(&self, child: &Child) -> io::Result<()> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-
-        if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        resume_primary_thread(child.id())
-    }
-
-    fn terminate(&self, child: &mut Child) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        unsafe { TerminateJobObject(self.0, 1) };
-        let _ = child.wait();
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ProcessTree {
-    fn drop(&mut self) {
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
-    }
-}
-
-#[cfg(windows)]
-fn resume_primary_thread(pid: u32) -> io::Result<()> {
-    use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
-
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let mut entry: THREADENTRY32 = unsafe { zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    let mut found = false;
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == pid {
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            if !thread.is_null() {
-                let resumed = unsafe { ResumeThread(thread) };
-                unsafe { CloseHandle(thread) };
-                if resumed != u32::MAX {
-                    found = true;
-                    break;
-                }
-            }
-        }
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    unsafe { CloseHandle(snapshot) };
-    found
-        .then_some(())
-        .ok_or_else(|| io::Error::other("suspended Codex thread could not be resumed"))
-}
-
-#[cfg(not(any(unix, windows)))]
-struct ProcessTree;
-
-#[cfg(not(any(unix, windows)))]
-impl ProcessTree {
-    fn prepare(_command: &mut Command) -> io::Result<Self> {
-        Ok(Self)
-    }
-
-    fn attach(&self, _child: &Child) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn terminate(&self, child: &mut Child) {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
 #[derive(Deserialize)]
 struct RpcEnvelope {
     id: Option<i64>,
@@ -758,6 +633,17 @@ mod tests {
         let executable = build_fixture(fixture.path());
 
         let success = copy_as(&executable, fixture.path(), "success");
+        let account_dir = fixture.path().join("account");
+        let profile = fetch_codex_profile(
+            Some(success.as_os_str()),
+            Some(&account_dir),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(
+            profile.identity.unwrap().workspace_name.as_deref(),
+            account_dir.to_str()
+        );
         for _ in 0..20 {
             let usage =
                 fetch_codex_account_usage(Some(success.as_os_str()), Duration::from_secs(2))
@@ -916,6 +802,18 @@ fn main() {
 
     match mode.as_str() {
         "success" => {
+            line.clear();
+            input.read_line(&mut line).unwrap();
+            assert!(line.contains("account/read") && line.contains("\"refreshToken\":false"));
+            if std::env::var_os("CODEX_HOME").is_some_and(|home| std::path::Path::new(&home).ends_with("account")) {
+                let escaped = std::env::var("CODEX_HOME")
+                    .unwrap()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                println!("{{\"id\":3,\"result\":{{\"account\":{{\"chatgptAccountId\":\"fixture\",\"workspaceName\":\"{escaped}\"}}}}}}");
+            } else {
+                println!("{{\"id\":3,\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}");
+            }
             print!("{{\"id\":2,\"result\":{{\"rateLimits\":{{\"primary\":");
             std::io::stdout().flush().unwrap();
             thread::sleep(Duration::from_millis(10));

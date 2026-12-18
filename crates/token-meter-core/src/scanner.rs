@@ -11,7 +11,7 @@ use crate::{
     cache::{CachedFile, FileSnapshot, TokenEventCache},
     hermes::{HermesScanOutcome, HermesScanner},
     models::{ScanResult, ScanSourceStatus, TokenDeviceMetadata, TokenEvent, TokenSource},
-    parser::{ParseError, parse_claude_file, parse_codex_file},
+    parser::{ParseError, parse_antigravity_file, parse_claude_file, parse_codex_file},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,6 +20,15 @@ pub struct ScannerRoots {
     pub codex_archive: Option<PathBuf>,
     pub claude_projects: Option<PathBuf>,
     pub hermes_database: Option<PathBuf>,
+    pub codex_homes: Vec<AccountLogRoot>,
+    pub claude_profile_projects: Vec<AccountLogRoot>,
+    pub antigravity_brains: Vec<AccountLogRoot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountLogRoot {
+    pub account_id: String,
+    pub path: PathBuf,
 }
 
 impl ScannerRoots {
@@ -34,6 +43,7 @@ impl ScannerRoots {
             codex_archive: Some(codex_archive.into()),
             claude_projects: Some(claude_projects.into()),
             hermes_database: Some(hermes_database.into()),
+            ..Self::default()
         }
     }
 }
@@ -82,10 +92,15 @@ impl<'a> TokenLogScanner<'a> {
                 .path
                 .as_deref()
                 .map_or_else(Enumeration::empty, |path| {
-                    enumerate_jsonl(path, root.source, &is_cancelled)
+                    if root.source == TokenSource::Antigravity {
+                        enumerate_antigravity_transcripts(path, &is_cancelled)
+                    } else {
+                        enumerate_jsonl(path, root.source, &is_cancelled)
+                    }
                 });
             for file in &mut enumeration.files {
                 file.snapshot.device_id = Some(self.local_device.id.clone());
+                file.account_id.clone_from(&root.account_id);
             }
             enumeration_completed &= enumeration.completed;
             let selected_files = enumeration
@@ -112,7 +127,10 @@ impl<'a> TokenLogScanner<'a> {
                 .iter()
                 .flat_map(|root| root.files.iter().map(|file| file.snapshot.path.clone()))
                 .collect();
-            let pruning_sources = if self.roots.claude_projects.is_some() {
+            let pruning_sources = if roots
+                .iter()
+                .any(|root| root.root.source == TokenSource::Claude && root.root.path.is_some())
+            {
                 HashSet::from([TokenSource::Claude])
             } else {
                 HashSet::new()
@@ -155,62 +173,78 @@ impl<'a> TokenLogScanner<'a> {
             return ScanResult::default();
         }
         fresh_events.extend(hermes.events.iter().cloned());
-        if enumeration_completed
-            && let (Some(cache), Some(sessions_root)) =
-                (self.cache, self.roots.codex_sessions.as_deref())
-        {
-            let sessions_root = canonical_or_owned(sessions_root);
-            let archived = roots
+        if enumeration_completed && let Some(cache) = self.cache {
+            let pairs = self
+                .roots
+                .codex_sessions
                 .iter()
-                .filter(|root| {
-                    root.root.source == TokenSource::Codex
-                        && root.root.path.as_ref() == self.roots.codex_archive.as_ref()
-                })
-                .flat_map(|root| &root.files)
-                .filter(|file| {
-                    cache
-                        .has_current_local_events(&file.snapshot)
-                        .unwrap_or(false)
-                })
-                .filter_map(|file| {
-                    file.path
-                        .file_name()
-                        .map(|name| (name.to_os_string(), file.snapshot.path.clone()))
-                })
-                .collect::<HashMap<_, _>>();
-            if !archived.is_empty() {
-                let moved = cache
-                    .local_log_origins(None)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|(path, source)| {
-                        let old = Path::new(&path);
-                        if source != TokenSource::Codex
-                            || !old.starts_with(&sessions_root)
-                            || old.exists()
-                        {
-                            return None;
-                        }
-                        archived
-                            .get(old.file_name()?)
-                            .map(|archive| (path, archive.clone()))
+                .zip(&self.roots.codex_archive)
+                .map(|(sessions, archive)| (sessions.clone(), archive.clone()))
+                .chain(self.roots.codex_homes.iter().map(|root| {
+                    (
+                        root.path.join("sessions"),
+                        root.path.join("archived_sessions"),
+                    )
+                }));
+            for (sessions_root, archive_root) in pairs {
+                let sessions_root = canonical_or_owned(&sessions_root);
+                let archive_root = canonical_or_owned(&archive_root);
+                let archived = roots
+                    .iter()
+                    .filter(|root| {
+                        root.root.source == TokenSource::Codex
+                            && root.root.path.as_deref().is_some_and(|path| {
+                                platform_paths_equal(&canonical_or_owned(path), &archive_root)
+                            })
                     })
-                    .collect::<Vec<_>>();
-                let mut overlap_errors = 0;
-                for (old, archive) in moved {
-                    if is_cancelled() {
-                        return ScanResult::default();
+                    .flat_map(|root| &root.files)
+                    .filter(|file| {
+                        cache
+                            .has_current_local_events(&file.snapshot)
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|file| {
+                        file.path
+                            .file_name()
+                            .map(|name| (name.to_os_string(), file.snapshot.path.clone()))
+                    })
+                    .collect::<HashMap<_, _>>();
+                if !archived.is_empty() {
+                    let moved = cache
+                        .local_log_origins(None)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|(path, source)| {
+                            let old = Path::new(&path);
+                            if source != TokenSource::Codex
+                                || !old.starts_with(&sessions_root)
+                                || old.exists()
+                            {
+                                return None;
+                            }
+                            archived
+                                .get(old.file_name()?)
+                                .map(|archive| (path, archive.clone()))
+                        })
+                        .collect::<Vec<_>>();
+                    let mut overlap_errors = 0;
+                    for (old, archive) in moved {
+                        if is_cancelled() {
+                            return ScanResult::default();
+                        }
+                        if cache.remove_moved_codex_overlap(&old, &archive).is_err() {
+                            overlap_errors += 1;
+                        }
                     }
-                    if cache.remove_moved_codex_overlap(&old, &archive).is_err() {
-                        overlap_errors += 1;
+                    if overlap_errors > 0
+                        && let Some(root) = roots.iter_mut().find(|root| {
+                            root.root.path.as_deref().is_some_and(|path| {
+                                platform_paths_equal(&canonical_or_owned(path), &archive_root)
+                            })
+                        })
+                    {
+                        root.parse_error_count += overlap_errors;
                     }
-                }
-                if overlap_errors > 0
-                    && let Some(root) = roots
-                        .iter_mut()
-                        .find(|root| root.root.path.as_ref() == self.roots.codex_archive.as_ref())
-                {
-                    root.parse_error_count += overlap_errors;
                 }
             }
         }
@@ -282,24 +316,21 @@ impl<'a> TokenLogScanner<'a> {
     }
 
     pub fn find_codex_files(&self) -> Vec<PathBuf> {
-        [
-            self.roots.codex_sessions.as_deref(),
-            self.roots.codex_archive.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .flat_map(|root| enumerate_jsonl(root, TokenSource::Codex, &|| false).files)
-        .map(|file| file.path)
-        .collect()
+        self.local_roots()
+            .into_iter()
+            .filter(|root| root.source == TokenSource::Codex)
+            .filter_map(|root| root.path)
+            .flat_map(|root| enumerate_jsonl(&root, TokenSource::Codex, &|| false).files)
+            .map(|file| file.path)
+            .collect()
     }
 
     pub fn find_claude_files(&self) -> Vec<PathBuf> {
-        self.roots
-            .claude_projects
-            .as_deref()
-            .map(|root| enumerate_jsonl(root, TokenSource::Claude, &|| false).files)
-            .unwrap_or_default()
+        self.local_roots()
             .into_iter()
+            .filter(|root| root.source == TokenSource::Claude)
+            .filter_map(|root| root.path)
+            .flat_map(|root| enumerate_jsonl(&root, TokenSource::Claude, &|| false).files)
             .map(|file| file.path)
             .collect()
     }
@@ -335,7 +366,11 @@ impl<'a> TokenLogScanner<'a> {
             Ok(events) => {
                 let events = events
                     .into_iter()
-                    .map(|event| event.with_device(&self.local_device))
+                    .map(|event| {
+                        event
+                            .with_device(&self.local_device)
+                            .with_account(file.account_id.clone())
+                    })
                     .collect::<Vec<_>>();
                 if let Some(cache) = self.cache {
                     let _ = cache.replace_local_events(&file.snapshot, &events, false);
@@ -375,7 +410,11 @@ impl<'a> TokenLogScanner<'a> {
         }
         let new_events = new_events
             .into_iter()
-            .map(|event| event.with_device(&self.local_device))
+            .map(|event| {
+                event
+                    .with_device(&self.local_device)
+                    .with_account(file.account_id.clone())
+            })
             .collect::<Vec<_>>();
         if cache
             .append_local_events(&file.snapshot, &new_events)
@@ -397,6 +436,7 @@ impl<'a> TokenLogScanner<'a> {
         match file.source {
             TokenSource::Codex => parse_codex_file(&file.path, offset, is_cancelled),
             TokenSource::Claude => parse_claude_file(&file.path, offset, is_cancelled),
+            TokenSource::Antigravity => parse_antigravity_file(&file.path, offset, is_cancelled),
             TokenSource::All => Ok(Vec::new()),
         }
     }
@@ -458,24 +498,84 @@ impl<'a> TokenLogScanner<'a> {
         result_from(events, source_statuses)
     }
 
-    fn local_roots(&self) -> [LogRoot; 3] {
-        [
-            LogRoot {
-                source: TokenSource::Codex,
-                label: "Codex sessions",
-                path: self.roots.codex_sessions.clone(),
-            },
-            LogRoot {
-                source: TokenSource::Codex,
-                label: "Codex archive",
-                path: self.roots.codex_archive.clone(),
-            },
-            LogRoot {
-                source: TokenSource::Claude,
-                label: "Claude projects",
-                path: self.roots.claude_projects.clone(),
-            },
-        ]
+    fn local_roots(&self) -> Vec<LogRoot> {
+        let mut roots = Vec::new();
+        let mut push = |source, label, path: Option<PathBuf>, account_id: &str| {
+            if let Some(path) = path.as_deref().map(canonical_or_owned)
+                && roots.iter().any(|root: &LogRoot| {
+                    root.source == source
+                        && root
+                            .path
+                            .as_deref()
+                            .is_some_and(|other| platform_paths_equal(other, &path))
+                })
+            {
+                return;
+            }
+            roots.push(LogRoot {
+                source,
+                label,
+                path,
+                account_id: Some(account_id.into()),
+            });
+        };
+        push(
+            TokenSource::Codex,
+            "Codex sessions",
+            self.roots.codex_sessions.clone(),
+            "default",
+        );
+        push(
+            TokenSource::Codex,
+            "Codex archive",
+            self.roots.codex_archive.clone(),
+            "default",
+        );
+        push(
+            TokenSource::Claude,
+            "Claude projects",
+            self.roots.claude_projects.clone(),
+            "default",
+        );
+        for root in &self.roots.codex_homes {
+            push(
+                TokenSource::Codex,
+                "Codex sessions",
+                Some(root.path.join("sessions")),
+                &root.account_id,
+            );
+            push(
+                TokenSource::Codex,
+                "Codex archive",
+                Some(root.path.join("archived_sessions")),
+                &root.account_id,
+            );
+        }
+        for root in &self.roots.claude_profile_projects {
+            push(
+                TokenSource::Claude,
+                "Claude projects",
+                Some(root.path.clone()),
+                &root.account_id,
+            );
+        }
+        if self.roots.antigravity_brains.is_empty() {
+            push(
+                TokenSource::Antigravity,
+                "Antigravity brain",
+                None,
+                "default",
+            );
+        }
+        for root in &self.roots.antigravity_brains {
+            push(
+                TokenSource::Antigravity,
+                "Antigravity brain",
+                Some(root.path.clone()),
+                &root.account_id,
+            );
+        }
+        roots
     }
 }
 
@@ -489,6 +589,11 @@ fn result_from(events: Vec<TokenEvent>, source_statuses: Vec<ScanSourceStatus>) 
         claude_file_count: source_statuses
             .iter()
             .filter(|status| status.source == TokenSource::Claude)
+            .map(|status| status.scanned_file_count)
+            .sum(),
+        antigravity_file_count: source_statuses
+            .iter()
+            .filter(|status| status.source == TokenSource::Antigravity)
             .map(|status| status.scanned_file_count)
             .sum(),
         parse_error_count: source_statuses
@@ -534,6 +639,7 @@ struct LogRoot {
     source: TokenSource,
     label: &'static str,
     path: Option<PathBuf>,
+    account_id: Option<String>,
 }
 
 struct RootScan {
@@ -549,6 +655,7 @@ struct LogFile {
     source: TokenSource,
     modified_at: DateTime<Utc>,
     snapshot: FileSnapshot,
+    account_id: Option<String>,
 }
 
 struct Enumeration {
@@ -659,26 +766,13 @@ fn enumerate_jsonl(
                 error_count += 1;
                 continue;
             };
-            let Ok(modified) = metadata.modified() else {
-                completed = false;
-                error_count += 1;
-                continue;
-            };
-            let modified_at: DateTime<Utc> = modified.into();
-            files.push(LogFile {
-                snapshot: FileSnapshot {
-                    path: path.to_string_lossy().into_owned(),
-                    source: Some(source),
-                    size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
-                    modified_at: modified
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0.0, |duration| duration.as_secs_f64()),
-                    device_id: None,
-                },
-                path,
-                source,
-                modified_at,
-            });
+            match log_file(path, source, metadata) {
+                Ok(file) => files.push(file),
+                Err(_) => {
+                    completed = false;
+                    error_count += 1;
+                }
+            }
         }
     }
     files.sort_by(|left, right| {
@@ -692,6 +786,96 @@ fn enumerate_jsonl(
         completed,
         error_count,
     }
+}
+
+fn log_file(
+    path: PathBuf,
+    source: TokenSource,
+    metadata: fs::Metadata,
+) -> std::io::Result<LogFile> {
+    let modified = metadata.modified()?;
+    Ok(LogFile {
+        snapshot: FileSnapshot {
+            path: path.to_string_lossy().into_owned(),
+            source: Some(source),
+            size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+            modified_at: modified
+                .duration_since(UNIX_EPOCH)
+                .map_or(0.0, |duration| duration.as_secs_f64()),
+            device_id: None,
+        },
+        path,
+        source,
+        modified_at: modified.into(),
+        account_id: None,
+    })
+}
+
+fn enumerate_antigravity_transcripts(root: &Path, is_cancelled: &impl Fn() -> bool) -> Enumeration {
+    let mut result = Enumeration::empty();
+    let entries = match fs::read_dir(canonical_or_owned(root)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return result,
+        Err(_) => {
+            return Enumeration {
+                completed: false,
+                error_count: 1,
+                ..result
+            };
+        }
+    };
+    let transcript = |entry: std::io::Result<fs::DirEntry>| -> std::io::Result<Option<LogFile>> {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || is_hidden(&entry) {
+            return Ok(None);
+        }
+        let generated = entry.path().join(".system_generated");
+        let logs = generated.join("logs");
+        for dir in [&generated, &logs] {
+            match fs::symlink_metadata(dir) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+            let path = logs.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {
+                    return log_file(path, TokenSource::Antigravity, metadata).map(Some);
+                }
+                Ok(_) => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    };
+    for entry in entries {
+        if is_cancelled() {
+            result.completed = false;
+            break;
+        }
+        match transcript(entry) {
+            Ok(Some(file)) => result.files.push(file),
+            Ok(None) => {}
+            Err(_) => {
+                result.completed = false;
+                result.error_count += 1;
+            }
+        }
+    }
+    result
+}
+
+fn platform_paths_equal(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    return left
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy());
+    #[cfg(not(windows))]
+    return left == right;
 }
 
 fn is_hidden(entry: &fs::DirEntry) -> bool {
@@ -717,6 +901,86 @@ mod tests {
 
     use super::*;
     use crate::cache::OriginKind;
+
+    #[test]
+    fn multi_profile_scan_prefers_full_transcripts_and_keeps_portable_ids() {
+        let dir = tempdir().unwrap();
+        let brains = [dir.path().join("mac-brain"), dir.path().join("win-brain")];
+        let transcript = concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"Active Workspaces:\\n/tmp/project\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":2,\"created_at\":\"2026-12-18T03:49:14Z\",\"model\":\"gemini\",\"input_tokens\":11,\"output_tokens\":9,\"cache_read_tokens\":47}\n",
+        );
+        let mut full_paths = Vec::new();
+        for brain in &brains {
+            let logs = brain.join("b31830b8-061a-4dd0-a100-4371357a4570/.system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            let full = logs.join("transcript_full.jsonl");
+            fs::write(&full, transcript).unwrap();
+            fs::write(
+                logs.join("transcript.jsonl"),
+                transcript.replace("47", "100"),
+            )
+            .unwrap();
+            full_paths.push(full);
+        }
+        let first = parse_antigravity_file(&full_paths[0], 0, || false).unwrap();
+        let second = parse_antigravity_file(&full_paths[1], 0, || false).unwrap();
+        assert_eq!(first[0].id, second[0].id);
+        assert_eq!(first[0].session_id, "b31830b8-061a-4dd0-a100-4371357a4570");
+        assert_eq!(first[0].project_path, "/tmp/project");
+        assert_eq!(first[0].usage.total, 67);
+        let cache = TokenEventCache::open_or_create(&dir.path().join("cache.sqlite")).unwrap();
+        let mut roots = roots(dir.path());
+        roots.antigravity_brains.push(AccountLogRoot {
+            account_id: "agy-work".into(),
+            path: brains[0].clone(),
+        });
+        let claude = dir.path().join("work-claude/projects");
+        fs::create_dir_all(&claude).unwrap();
+        fs::write(
+            claude.join("fixture.jsonl"),
+            r#"{"timestamp":"2026-12-18T03:49:14Z","message":{"usage":{"input_tokens":4}}}"#,
+        )
+        .unwrap();
+        roots.claude_profile_projects.push(AccountLogRoot {
+            account_id: "claude-work".into(),
+            path: claude,
+        });
+        let scanner =
+            TokenLogScanner::new(roots, TokenDeviceMetadata::local_fallback(), Some(&cache));
+        let first_scan = scanner.scan(None, None, || false);
+        assert_eq!(first_scan.antigravity_file_count, 1);
+        assert_eq!(first_scan.events.len(), 2);
+        assert!(
+            first_scan
+                .events
+                .iter()
+                .any(|event| event.account_id.as_deref() == Some("agy-work"))
+        );
+        assert!(
+            first_scan
+                .events
+                .iter()
+                .any(|event| event.account_id.as_deref() == Some("claude-work"))
+        );
+        let extra = transcript
+            .lines()
+            .nth(1)
+            .unwrap()
+            .replace("\"step_index\":2", "\"step_index\":3");
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&full_paths[0])
+            .unwrap();
+        writeln!(file, "{extra}").unwrap();
+        let appended =
+            parse_antigravity_file(&full_paths[0], transcript.len() as u64, || false).unwrap();
+        assert_eq!(appended.len(), 1);
+        assert_ne!(appended[0].id, first[0].id);
+        assert_eq!(scanner.scan(None, None, || false).events.len(), 3);
+        fs::remove_dir_all(&brains[0]).unwrap();
+        assert_eq!(scanner.scan(None, None, || false).events.len(), 3);
+    }
 
     fn roots(base: &Path) -> ScannerRoots {
         ScannerRoots::new(
