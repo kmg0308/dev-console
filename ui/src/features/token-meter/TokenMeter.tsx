@@ -326,6 +326,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const [loadError, setLoadError] = useState<string>();
   const [collectionError, setCollectionError] = useState<string>();
   const [reload, setReload] = useState(0);
+  const [advancedAccountActions, setAdvancedAccountActions] = useState<HTMLDivElement | null>(null);
   const [collecting, setCollecting] = useState(false);
   const collectionInFlight = useRef(false);
   const collectionPending = useRef(false);
@@ -618,7 +619,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         {sourceOpen && <div className="tm-source-tabs" id="tm-source-selector" role="group" aria-label="Token source">{SOURCES.map((option) => <button className={source === option.value ? "selected" : ""} type="button" aria-pressed={source === option.value} onClick={() => { setSource(option.value); setSourceOpen(false); }} key={option.value}>{option.label}</button>)}</div>}
       </header>
 
-      <ProviderLimitsPanel source={source} revision={reload} onSourcesChanged={refreshDashboard} formatTokens={(value) => formatTokens(value, exact)} formatDate={formatDate} />
+      <ProviderLimitsPanel source={source} revision={reload} advancedActions={advancedAccountActions} onSourcesChanged={refreshDashboard} formatTokens={(value) => formatTokens(value, exact)} formatDate={formatDate} />
 
       {update?.availableVersion && <section className="tm-card tm-update-banner" aria-label="Update available"><DownloadSimple size={18} weight="fill" /><p>{update.status || `Version ${update.availableVersion} is available`}</p><button className="tm-button tm-primary" type="button" disabled={update.busy} onClick={update.onInstall}>Update Now</button><button className="tm-button" type="button" disabled={update.busy} onClick={update.onOpen}>Details</button></section>}
 
@@ -706,6 +707,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
             }} /></label>)}
             <div className="tm-actions"><button className="tm-button tm-primary" type="submit" disabled={action.kind === "working"}>Save Paths</button></div>
           </form>
+          <div className="tm-advanced-actions tm-account-folder-actions" ref={setAdvancedAccountActions} />
           <form className="tm-manual-sync" onSubmit={(event) => { event.preventDefault(); void saveSyncFolder(syncPath.trim()); }}><label>Manual sync folder path<input type="text" value={syncPath} placeholder="Enter an absolute folder path" onChange={(event) => { setSyncPath(event.target.value); syncPathDirty.current = true; }} /></label><button className="tm-button" type="submit" disabled={!syncPath.trim() || action.kind === "working"}><Folder weight="bold" />Use Folder</button></form>
           {backgroundEnabled !== undefined && <label><input type="checkbox" checked={backgroundEnabled} disabled={backgroundUpdating} onChange={() => void toggleBackground()} /> Collect usage in the background</label>}
           <div className="tm-advanced-actions"><button className="tm-button" type="button" disabled={action.kind === "working"} onClick={rebuildCache}><Wrench weight="bold" />Rebuild Cache</button></div>
