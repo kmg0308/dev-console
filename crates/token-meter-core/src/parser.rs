@@ -304,7 +304,7 @@ pub fn parse_antigravity_file(
             .seek(SeekFrom::Start(start_offset - 1))
             .map_err(read_error)?;
         let mut previous = [0];
-        if reader.read_exact(&mut previous).is_err() || previous != [b'\n'] {
+        if reader.read_exact(&mut previous).is_err() || previous != *b"\n" {
             return Err(ParseError::RequiresFullFile);
         }
     } else {

@@ -712,15 +712,14 @@ pub fn token_meter_select_account(
     account_id: String,
 ) -> Result<(), String> {
     state.account_access()?;
-    if account_id.starts_with("remote:") {
-        if !state
+    if account_id.starts_with("remote:")
+        && !state
             .provider_accounts(Some(provider))?
             .accounts
             .iter()
             .any(|account| account.profile.id == account_id)
-        {
-            return Err("The synced account is unavailable.".into());
-        }
+    {
+        return Err("The synced account is unavailable.".into());
     }
     state.change_profiles(false, |settings| {
         if !account_id.starts_with("remote:") {

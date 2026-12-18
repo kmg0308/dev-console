@@ -19,15 +19,14 @@ fn main() {
         Some(mode) if mode == std::ffi::OsStr::new("--agy-fixture") => {
             assert_eq!(env::args().skip(2).collect::<Vec<_>>(), ["usage", "--json"]);
             println!(
-                "{}",
-                r#"{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.73}]}]}"#
+                r#"{{"groups":[{{"name":"Gemini","buckets":[{{"window":"5h","remaining_fraction":0.73}}]}}]}}"#
             );
             return;
         }
         Some(mode) if mode == std::ffi::OsStr::new("--claude-fixture") => {
             assert_eq!(env::args().skip(2).collect::<Vec<_>>(), ["auth", "status"]);
             assert!(env::var_os("CLAUDE_CONFIG_DIR").is_some());
-            println!("{}", r#"{"loggedIn":true}"#);
+            println!(r#"{{"loggedIn":true}}"#);
             return;
         }
         Some(mode) if mode == std::ffi::OsStr::new("--hold") => {
