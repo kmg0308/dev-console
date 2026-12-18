@@ -806,7 +806,11 @@ fn main() {
             input.read_line(&mut line).unwrap();
             assert!(line.contains("account/read") && line.contains("\"refreshToken\":false"));
             if std::env::var_os("CODEX_HOME").is_some_and(|home| std::path::Path::new(&home).ends_with("account")) {
-                println!("{{\"id\":3,\"result\":{{\"account\":{{\"chatgptAccountId\":\"fixture\",\"workspaceName\":\"{}\"}}}}}}", std::env::var("CODEX_HOME").unwrap());
+                let escaped = std::env::var("CODEX_HOME")
+                    .unwrap()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                println!("{{\"id\":3,\"result\":{{\"account\":{{\"chatgptAccountId\":\"fixture\",\"workspaceName\":\"{escaped}\"}}}}}}");
             } else {
                 println!("{{\"id\":3,\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}");
             }
