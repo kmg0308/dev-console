@@ -27,6 +27,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Keyb
 import { pickDirectory } from "../../folder-dialog";
 import { ProviderLimitsPanel, type Provider } from "./ProviderLimitsPanel";
 import type { WeeklyHistorySample } from "./limitHistory";
+import { usageSeries, usageValue, type UsageGrouping } from "./usageSeries";
 import "./token-meter.css";
 
 type TokenSource = "all" | Provider;
@@ -48,6 +49,7 @@ type UsageBucket = {
   end: Timestamp;
   usage: TokenUsage;
   deviceTotals: Record<string, TokenCount>;
+  sourceUsage: Partial<Record<Provider, TokenUsage>>;
 };
 
 type UsageRow = {
@@ -150,8 +152,8 @@ export type TokenMeterUpdate = {
 
 type DashboardRequest = DashboardSelection;
 type ActionState = { kind: "idle" | "working" | "success" | "error"; scope?: "sources" | "sync"; message?: string };
+type CleanupTarget = { id: string; path: string };
 type CleanupPlan = { planId: string; candidateCount: number; totalBytes: string; codexHome: string };
-type DeviceSeries = { id: string; name: string; color: string; order: number };
 type ChartSegment = { label: string; value: bigint; className: string };
 const sourceFields = {
   codexHome: "Codex home",
@@ -166,11 +168,13 @@ type SourcePaths = Record<keyof typeof sourceFields, string>;
 const sourceKeys = Object.keys(sourceFields) as (keyof SourcePaths)[];
 
 const SOURCES: Array<{ value: TokenSource; label: string }> = [
-  { value: "all", label: "All" },
+  { value: "all", label: "All tools" },
   { value: "codex", label: "Codex" },
   { value: "claude", label: "Claude Code" },
   { value: "antigravity", label: "Antigravity" },
 ];
+
+const TOOL_COLORS: Record<Provider, string> = { codex: "var(--tm-accent)", antigravity: "var(--tm-violet)", claude: "var(--tm-claude)" };
 
 const DEVICE_COLORS = [
   "#63b8ff", "#ff8f40", "#43d696", "#c396ff", "#ffd85e",
@@ -243,14 +247,6 @@ function usageComponents(usage: TokenUsage): ChartSegment[] {
   ].filter((segment) => segment.value > 0n);
 }
 
-function deviceSegments(bucket: UsageBucket, series: Map<string, DeviceSeries>) {
-  return Object.entries(bucket.deviceTotals).flatMap(([id, total]) => {
-    const device = series.get(id);
-    const value = BigInt(total);
-    return device && value > 0n ? [{ ...device, value }] : [];
-  }).sort((left, right) => left.order - right.order);
-}
-
 function niceMaximum(value: number) {
   if (value <= 1) return 1;
   const magnitude = 10 ** Math.floor(Math.log10(value));
@@ -317,6 +313,7 @@ function CollapsibleLabel({ children }: { children: ReactNode }) {
 
 export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const [source, setSource] = useState<TokenSource>("all");
+  const [grouping, setGrouping] = useState<UsageGrouping>("device");
   const [sourceOpen, setSourceOpen] = useState(false);
   const [range, setRange] = useState("8h");
   const [bucket, setBucket] = useState("auto");
@@ -339,7 +336,26 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const [activeBucket, setActiveBucket] = useState(0);
   const [visibleBucket, setVisibleBucket] = useState<number | null>(null);
   const cleanupDays = 90;
+  const [cleanupTargets, setCleanupTargets] = useState<CleanupTarget[]>([]);
+  const [cleanupTarget, setCleanupTarget] = useState("");
+  const cleanupSyncPath = snapshot?.settings.syncFolderPath;
+  useEffect(() => {
+    let current = true;
+    if (cleanupSyncPath) {
+      void invoke<CleanupTarget[]>("token_meter_cleanup_targets").then((targets) => {
+        if (current) setCleanupTargets(targets);
+      }).catch(() => {
+        if (current) setCleanupTargets([]);
+      });
+    } else setCleanupTargets([]);
+    return () => { current = false; };
+  }, [cleanupSyncPath, reload]);
+  const cleanupFolder = cleanupTargets.length === 1 ? cleanupTargets[0]
+    : cleanupTargets.find((target) => target.id === cleanupTarget);
+  const cleanupAccountId = cleanupFolder?.id;
+  const cleanupPath = cleanupFolder?.path;
   const [cleanupPlan, setCleanupPlan] = useState<CleanupPlan>();
+  useEffect(() => { setCleanupPlan(undefined); }, [cleanupAccountId, cleanupPath, cleanupSyncPath]);
   const [syncPath, setSyncPath] = useState("");
   const syncPathDirty = useRef(false);
   const [sourcePaths, setSourcePaths] = useState<SourcePaths>(() => Object.fromEntries(sourceKeys.map((key) => [key, ""])) as SourcePaths);
@@ -458,7 +474,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
     setAction({ kind: "working", scope: "sources", message: "Checking old sessions…" });
     setCleanupPlan(undefined);
     try {
-      const plan = await invoke<CleanupPlan>("token_meter_cleanup_preview", { olderThanDays: cleanupDays });
+      const plan = await invoke<CleanupPlan>("token_meter_cleanup_preview", { olderThanDays: cleanupDays, accountId: cleanupAccountId });
       setCleanupPlan(plan);
       setAction({ kind: "success", scope: "sources", message: `${integer.format(plan.candidateCount)} sessions can be archived (${formatTokens(plan.totalBytes, false)} bytes) under ${plan.codexHome}.` });
     } catch (reason) {
@@ -562,22 +578,20 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const chartMaximum = niceMaximum(Math.max(1, ...snapshot.buckets.map((item) => tokenNumber(item.usage.total))));
   const selectedBucket = visibleBucket == null ? undefined : snapshot.buckets[visibleBucket];
   const selectedDevice = snapshot.selection.filters.device;
-  const deviceSeries = new Map(snapshot.filterOptions.devices.flatMap(({ id, name }, order) => {
-    if (selectedDevice && selectedDevice !== id) return [];
-    const color = DEVICE_COLORS[snapshot.filterOptions.deviceColors[id] ?? 0];
-    return [[id, { id, name, color, order }] as const];
-  }));
-  const deviceTotals = new Map<string, bigint>();
-  for (const item of snapshot.buckets) {
-    for (const [id, total] of Object.entries(item.deviceTotals)) {
-      deviceTotals.set(id, (deviceTotals.get(id) ?? 0n) + BigInt(total));
-    }
-  }
-  const selectedSegments = selectedBucket ? deviceSegments(selectedBucket, deviceSeries) : [];
+  const chartSeries = usageSeries(snapshot.buckets, grouping, grouping === "device"
+    ? snapshot.filterOptions.devices.filter(({ id }) => !selectedDevice || selectedDevice === id)
+      .map(({ id, name }) => ({ id, name, color: DEVICE_COLORS[snapshot.filterOptions.deviceColors[id] ?? 0] }))
+    : SOURCES.flatMap(({ value, label }) => value !== "all" && (snapshot.selection.source === "all" || snapshot.selection.source === value)
+      ? [{ id: value, name: label, color: TOOL_COLORS[value] }] : []));
+  const segmentsFor = (item: UsageBucket) => chartSeries.flatMap((series) => {
+    const value = usageValue(item, grouping, series.id);
+    return value > 0n ? [{ ...series, value }] : [];
+  });
+  const selectedSegments = selectedBucket ? segmentsFor(selectedBucket) : [];
   const components = usageComponents(snapshot.total);
   const componentTotal = components.reduce((sum, item) => sum + item.value, 0n);
   const noUsage = BigInt(snapshot.total.total) === 0n && snapshot.groups.sessions.length === 0;
-  const selectedSource = SOURCES.find((item) => item.value === source)?.label ?? "All";
+  const selectedSource = SOURCES.find((item) => item.value === source)?.label ?? "All tools";
   const geometry = chartGeometry(snapshot.buckets);
   const syncPanel = (
     <div className="tm-card tm-sync">
@@ -615,7 +629,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         </div>
         <p className={`tm-total${exact ? " exact" : ""}`} id="tm-summary-title">{formatTokens(snapshot.total.total, exact)} <span>tokens</span></p>
         <dl className="tm-metrics">
-          {Array.from(deviceSeries.values(), (item) => <div key={item.id}><dt><i className="tm-dot" style={{ backgroundColor: item.color }} />{item.name}</dt><dd>{formatTokens(deviceTotals.get(item.id) ?? 0n, exact)}</dd></div>)}
+          {chartSeries.map((item) => <div key={item.id}><dt><i className="tm-dot" style={{ backgroundColor: item.color }} />{item.name}</dt><dd>{formatTokens(item.total, exact)}</dd></div>)}
           <div><dt>Sessions</dt><dd>{integer.format(snapshot.sessionCount)}</dd></div>
           {snapshot.settings.syncFolderPath && <div><dt>Devices</dt><dd>{integer.format(snapshot.filterOptions.devices.length)}</dd></div>}
         </dl>
@@ -627,7 +641,16 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
 
       <section className="tm-section tm-usage-section" aria-labelledby="tm-usage-title">
         <div className="tm-section-heading">
-          <h3 id="tm-usage-title">Usage</h3>
+          <div className="tm-usage-heading">
+            <h3 id="tm-usage-title">Usage</h3>
+            <fieldset className="tm-usage-group">
+              <legend className="tm-sr-only">Group usage</legend>
+              {(["device", "tool"] as const).map((value) => <label key={value}>
+                <input type="radio" name="usage-grouping" checked={grouping === value} onChange={() => setGrouping(value)} />
+                <span>By {value}</span>
+              </label>)}
+            </fieldset>
+          </div>
           <div className="tm-controls">
             <label className="tm-select-control"><CalendarBlank weight="bold" /><span className="tm-sr-only">Range</span><select value={range} onChange={(event) => setRange(event.target.value)}>{RANGES.map((value) => <option key={value}>{value}</option>)}</select><CaretDown className="tm-select-chevron" weight="bold" /></label>
             <label className="tm-select-control"><ChartBarHorizontal weight="bold" /><span className="tm-sr-only">Bucket</span><select value={bucket} onChange={(event) => setBucket(event.target.value)}>{BUCKETS.map(([value, label]) => <option value={value} key={value}>{value === "auto" ? `${label}: ${autoBucketLabel(range)}` : label}</option>)}</select><CaretDown className="tm-select-chevron" weight="bold" /></label>
@@ -640,7 +663,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
               <div className="tm-y-axis" aria-hidden="true">{[1, .75, .5, .25, 0].map((ratio) => <span style={{ top: `${(1 - ratio) * 100}%` }} key={ratio}>{formatTokens(Math.round(chartMaximum * ratio), exact)}</span>)}</div>
               <div className="tm-chart" aria-label="Token usage over time" onPointerLeave={() => setVisibleBucket(null)}>
                 {snapshot.buckets.map((item, index) => {
-                  const segments = deviceSegments(item, deviceSeries);
+                  const segments = segmentsFor(item);
                   const label = `${formatDate(item.start, true)}, ${formatTokens(item.usage.total, exact)} tokens${segments.map((segment) => `, ${segment.name} ${formatTokens(segment.value, exact)}`).join("")}`;
                   return <button className={`tm-chart-bar${visibleBucket === index ? " active" : ""}`} style={geometry.style(index)} type="button" aria-label={label} tabIndex={activeBucket === index ? 0 : -1} key={`${String(item.start)}-${index}`} onBlur={() => setVisibleBucket(null)} onFocus={() => { setActiveBucket(index); setVisibleBucket(index); }} onPointerEnter={() => setVisibleBucket(index)} onKeyDown={(event) => moveChartFocus(event, index)}>{segments.length > 0 && <span className="tm-bar-stack" style={{ height: `${tokenNumber(item.usage.total) / chartMaximum * 100}%` }} aria-hidden="true">{segments.map((segment) => <i style={{ backgroundColor: segment.color, flexGrow: tokenNumber(segment.value) }} key={segment.id} />)}</span>}</button>;
                 })}
@@ -648,7 +671,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
               <div className="tm-x-axis" aria-hidden="true">{chartLabelIndexes(snapshot.buckets.length).map((index) => <span style={{ left: `${geometry.position(index)}%` }} key={index}>{formatDate(snapshot.buckets[index]?.start, true)}</span>)}</div>
             </div>
             {selectedBucket && visibleBucket != null && <output className="tm-chart-tooltip" aria-live="polite" style={{ left: `clamp(min(142px, 50%), ${geometry.position(visibleBucket)}%, max(50%, calc(100% - 142px)))` }}><small>{formatDate(selectedBucket.start, true)}</small><strong>{formatTokens(selectedBucket.usage.total, exact)} <em>tokens</em></strong>{selectedSegments.map((segment) => <span key={segment.id}><i className="tm-dot" style={{ backgroundColor: segment.color }} />{segment.name}<b>{formatTokens(segment.value, exact)}</b></span>)}</output>}
-            <div className="tm-chart-legend" aria-label="Chart legend">{Array.from(deviceSeries.values(), (item) => <span key={item.id}><i style={{ backgroundColor: item.color }} />{item.name}</span>)}</div>
+            <div className="tm-chart-legend" aria-label="Chart legend">{chartSeries.map((item) => <span key={item.id}><i style={{ backgroundColor: item.color }} />{item.name}{grouping === "tool" && item.id === "codex" && <small title="Hermes usage is counted under Codex.">(includes Hermes)</small>}</span>)}</div>
           </>}
         </div>
       </section>
@@ -668,7 +691,12 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
 
       <section className="tm-section" aria-labelledby="tm-source-title">
         <h3 id="tm-source-title">Data Sources</h3>
-        <div className="tm-card tm-status-list">{snapshot.sourceStatuses.length === 0 ? <p className="tm-empty">Source status is not available.</p> : snapshot.sourceStatuses.map((status) => <SourceStatus status={status} key={`${status.label}-${status.path}`} />)}{snapshot.settings.syncFolderPath && <div className="tm-cleanup"><button className="tm-button" type="button" disabled={action.kind === "working"} onClick={previewCleanup}><SlidersHorizontal weight="bold" />Preview Cleanup</button>{cleanupPlan && cleanupPlan.candidateCount > 0 && <button className="tm-button tm-primary" type="button" disabled={action.kind === "working"} onClick={applyCleanup}><Archive weight="bold" />Archive Old Sessions</button>}</div>}</div>
+        <div className="tm-card tm-status-list">{snapshot.sourceStatuses.length === 0 ? <p className="tm-empty">Source status is not available.</p> : snapshot.sourceStatuses.map((status) => <SourceStatus status={status} key={`${status.label}-${status.path}`} />)}{snapshot.settings.syncFolderPath && <div className="tm-cleanup">
+          {cleanupTargets.length > 1 && <label>Codex folder<select value={cleanupTarget} disabled={action.kind === "working"} onChange={(event) => {
+            setCleanupTarget(event.target.value);
+            setCleanupPlan(undefined);
+          }}><option value="">Choose a folder</option>{cleanupTargets.map((target) => <option key={target.id} value={target.id}>{target.path}</option>)}</select></label>}
+          <button className="tm-button" type="button" disabled={action.kind === "working" || (cleanupTargets.length > 1 && !cleanupAccountId)} onClick={previewCleanup}><SlidersHorizontal weight="bold" />Preview Cleanup</button>{cleanupPlan && cleanupPlan.candidateCount > 0 && <button className="tm-button tm-primary" type="button" disabled={action.kind === "working"} onClick={applyCleanup}><Archive weight="bold" />Archive Old Sessions</button>}</div>}</div>
         <details className="tm-details tm-advanced"><summary><CollapsibleLabel>Advanced</CollapsibleLabel></summary><div className="tm-advanced-content">
           <form className="tm-source-settings" onSubmit={(event) => { event.preventDefault(); void saveSourcePaths(); }}>
             <p>Leave paths blank to use platform defaults.</p>

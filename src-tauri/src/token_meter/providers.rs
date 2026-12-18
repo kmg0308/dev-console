@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
+use tauri::ipc::Channel;
 use token_meter_core::{
     account_service::{fetch_codex_profile, login_codex_account},
     antigravity_account, claude_account,
@@ -13,14 +14,24 @@ use token_meter_core::{
 };
 
 type AccountKey = (AccountProvider, String);
-pub(super) type AccountLogins = Mutex<BTreeMap<AccountKey, Arc<AtomicBool>>>;
+pub(super) type AccountLogins = Mutex<BTreeMap<Uuid, Arc<AtomicBool>>>;
+const ANTIGRAVITY_CLI: &str = "cli";
+const LOGIN_CANCELLED: &str = "Sign-in cancelled.";
+
+fn antigravity_cli() -> ProviderAccountProfile {
+    ProviderAccountProfile {
+        id: ANTIGRAVITY_CLI.into(),
+        label: "Current CLI login".into(),
+        ..ProviderAccountProfile::default_for(AccountProvider::Antigravity)
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAccounts {
     accounts: Vec<AccountView>,
     active_accounts: BTreeMap<AccountProvider, String>,
-    antigravity_active_login_id: String,
+    refresh_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -47,6 +58,9 @@ fn profile(
     provider: AccountProvider,
     id: &str,
 ) -> Result<ProviderAccountProfile, String> {
+    if provider == AccountProvider::Antigravity && id == ANTIGRAVITY_CLI {
+        return Ok(antigravity_cli());
+    }
     settings
         .profiles(provider)
         .find(|profile| profile.id == id)
@@ -69,21 +83,6 @@ pub(super) fn profile_overlaps_sync(profile: &Path, folder: &Path) -> bool {
         || folder
             .ancestors()
             .any(|parent| crate::platform_paths_equal(parent, &profile))
-}
-
-fn active_ag(settings: &TokenMeterSettings) -> &str {
-    settings
-        .antigravity_active_login_id
-        .as_deref()
-        .unwrap_or("default")
-}
-
-fn label_text(label: &str) -> Result<String, String> {
-    let label = label.trim();
-    if label.is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control) {
-        return Err("Enter an account label between 1 and 80 characters.".into());
-    }
-    Ok(label.into())
 }
 
 impl TokenMeterState {
@@ -124,39 +123,19 @@ impl TokenMeterState {
         edit: impl FnOnce(&mut TokenMeterSettings) -> Result<T, String>,
     ) -> Result<T, String> {
         self.account_access()?;
+        let save = || {
+            self.with_settings(|settings| {
+                let value = edit(settings)?;
+                settings.save(&self.settings_path()).map_err(string_error)?;
+                Ok(value)
+            })
+        };
         if invalidate_scan {
             self.cancel_scan();
+            self.with_lock(|_| save())
+        } else {
+            save()
         }
-        self.with_lock(|state| {
-            let value = state.with_settings(|settings| {
-                let value = edit(settings)?;
-                settings
-                    .save(&state.settings_path())
-                    .map_err(string_error)?;
-                Ok(value)
-            })?;
-            if invalidate_scan {
-                state.invalidate_dashboard_data()?;
-            }
-            Ok(value)
-        })
-    }
-
-    fn with_profile(
-        &self,
-        provider: AccountProvider,
-        account_id: &str,
-        edit: impl FnOnce(&mut ProviderAccountProfile) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.change_profiles(false, |settings| {
-            let mut updated = profile(settings, provider, account_id)?;
-            edit(&mut updated)?;
-            settings
-                .accounts
-                .retain(|entry| entry.provider != provider || entry.id != account_id);
-            settings.accounts.push(updated);
-            Ok(())
-        })
     }
 
     fn profile_config_key(
@@ -172,19 +151,10 @@ impl TokenMeterState {
         let text = path.to_string_lossy();
         #[cfg(windows)]
         let text = text.to_lowercase();
-        Some(privacy_hash(&text))
-    }
-
-    fn force_account_sample(&self, provider: AccountProvider, id: &str) -> Result<(), String> {
-        let file_key = account_file_key(provider, id);
-        let _ = fs::remove_file(self.data_dir.join(format!("{file_key}.retry")));
-        if self.cache_path().exists() {
-            TokenEventCache::open_or_create(&self.cache_path())
-                .map_err(string_error)?
-                .mark_provider_due(provider, id)
-                .map_err(string_error)?;
-        }
-        Ok(())
+        Some(match &profile.auth_revision {
+            Some(revision) => privacy_hash(&format!("{text}:{revision}")),
+            None => privacy_hash(&text),
+        })
     }
 
     fn fetch_profile(
@@ -200,9 +170,13 @@ impl TokenMeterState {
                 let result = fetch_codex_profile(
                     self.account_executable(settings),
                     directory.as_deref(),
+                    profile.managed && profile.registered,
                     timeout,
                 )
                 .map_err(string_error)?;
+                if result.signed_out {
+                    return Err("Sign in to Codex to refresh limits.".into());
+                }
                 if let Some(identity) = result.identity {
                     previous.codex_identity = Some(identity);
                 }
@@ -245,7 +219,7 @@ impl TokenMeterState {
         &self,
         settings: &TokenMeterSettings,
         profile: &ProviderAccountProfile,
-        background: bool,
+        force: bool,
     ) -> Result<(), String> {
         let provider = profile.provider;
         let id = &profile.id;
@@ -253,6 +227,9 @@ impl TokenMeterState {
         let lock = self.lock_file(&format!("{file_key}.lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) if force => {
+                return Err("Account refresh is already in progress.".into());
+            }
             Err(fs::TryLockError::WouldBlock) => return Ok(()),
             Err(error) => return Err(string_error(error)),
         }
@@ -267,27 +244,26 @@ impl TokenMeterState {
             .map_err(string_error)?
             .unwrap_or_default();
         let config_key = self.profile_config_key(settings, profile);
-        let changed = status.config_key.is_some() && status.config_key != config_key;
+        let changed = (status.config_key.is_some() || profile.auth_revision.is_some())
+            && status.config_key != config_key;
         if changed {
             status = LocalAccountStatus::default();
-        } else {
-            if fs::metadata(&retry_path)
+        } else if !force
+            && fs::metadata(&retry_path)
                 .and_then(|metadata| metadata.modified())
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age < Duration::from_secs(retry))
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
         status.config_key = config_key;
         let now = Utc::now();
-        if status.fetched_at.is_some_and(|time| {
-            time <= now && time.timestamp().div_euclid(60) == now.timestamp().div_euclid(60)
-        }) {
-            return Ok(());
-        }
-        if background && provider == AccountProvider::Claude {
+        if !force
+            && status.fetched_at.is_some_and(|time| {
+                time <= now && time.timestamp().div_euclid(60) == now.timestamp().div_euclid(60)
+            })
+        {
             return Ok(());
         }
         let previous_identity = status.codex_identity.clone();
@@ -311,7 +287,7 @@ impl TokenMeterState {
         let history = status
             .limits
             .as_ref()
-            .filter(|_| status.error.is_none())
+            .filter(|_| status.error.is_none() && provider != AccountProvider::Antigravity)
             .map_or_else(LimitHistory::new, |limits| {
                 limits
                     .windows
@@ -330,8 +306,8 @@ impl TokenMeterState {
                     .collect()
             });
         self.with_settings(|current| {
-            let same_profile = current.profiles(provider).any(|candidate| {
-                candidate.id == *id
+            let same_profile = profile_for_sample(current, provider, id).is_some_and(|candidate| {
+                candidate.auth_revision == profile.auth_revision
                     && self.profile_dir(current, &candidate) == self.profile_dir(settings, profile)
             });
             let source_paths_match = match provider {
@@ -340,7 +316,7 @@ impl TokenMeterState {
                 }
                 AccountProvider::Antigravity => {
                     current.antigravity_executable_path == settings.antigravity_executable_path
-                        && active_ag(current) == id
+                        && id == ANTIGRAVITY_CLI
                 }
                 AccountProvider::Claude => {
                     current.claude_executable_path == settings.claude_executable_path
@@ -358,18 +334,25 @@ impl TokenMeterState {
                     .zip(after.account_id.as_ref())
                     .is_some_and(|(a, b)| a != b)
                     || before
+                        .user_id
+                        .as_ref()
+                        .zip(after.user_id.as_ref())
+                        .is_some_and(|(a, b)| a != b)
+                    || before
                         .email
                         .as_ref()
                         .zip(after.email.as_ref())
                         .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+                    || before
+                        .workspace_name
+                        .as_ref()
+                        .zip(after.workspace_name.as_ref())
+                        .is_some_and(|(a, b)| a != b)
             } else {
                 false
             };
-            if changed || identity_changed {
-                cache.clear_provider(provider, id).map_err(string_error)?;
-                if status.error.is_some() {
-                    status.limits = None;
-                }
+            if (changed || identity_changed) && status.error.is_some() {
+                status.limits = None;
             }
             cache
                 .record_provider(
@@ -378,6 +361,7 @@ impl TokenMeterState {
                     status.fetched_at.unwrap_or(now),
                     &status,
                     &history,
+                    changed || identity_changed,
                 )
                 .map_err(string_error)?;
             if id == "default"
@@ -400,10 +384,12 @@ impl TokenMeterState {
             .into_iter()
             .filter(|value| provider.is_none_or(|filter| filter == *value))
             .filter(|value| !background || *value != AccountProvider::Claude)
-            .flat_map(|provider| settings.profiles(provider))
-            .filter(|profile| {
-                profile.provider != AccountProvider::Antigravity
-                    || profile.id == active_ag(&settings)
+            .flat_map(|provider| {
+                if provider == AccountProvider::Antigravity {
+                    vec![antigravity_cli()]
+                } else {
+                    settings.profiles(provider).collect()
+                }
             })
             .collect::<Vec<_>>();
         let mut first_error = None;
@@ -413,7 +399,7 @@ impl TokenMeterState {
                 let workers = batch
                     .iter()
                     .map(|profile| {
-                        scope.spawn(move || self.sample_profile(settings, profile, background))
+                        scope.spawn(move || self.sample_profile(settings, profile, false))
                     })
                     .collect::<Vec<_>>();
                 for worker in workers {
@@ -448,13 +434,12 @@ impl TokenMeterState {
         let mut accounts = BTreeMap::<AccountKey, SharedLimitAccount>::new();
         for provider in AccountProvider::ALL {
             for profile in settings.profiles(provider) {
-                if let Ok(Some(status)) =
-                    cache.provider_value::<LocalAccountStatus>(provider, &profile.id)
-                    && (status.config_key.is_none()
+                if let Ok((Some(status), history)) =
+                    cache.provider_reading(provider, &profile.id, since)
+                    && ((status.config_key.is_none() && profile.auth_revision.is_none())
                         || status.config_key == self.profile_config_key(settings, &profile))
                     && let Some(key) = profile_key(&profile, &status, &settings.local_device_id)
                     && let Some(snapshot) = status.limits
-                    && let Ok(history) = cache.provider_history(provider, &profile.id, since)
                 {
                     let account = SharedLimitAccount {
                         provider,
@@ -531,7 +516,10 @@ impl TokenMeterState {
                 .events(Some(since))
                 .map_err(string_error)?
                 .into_iter()
-                .filter(|event| event.source == TokenSource::Claude)
+                .filter(|event| {
+                    event.source == TokenSource::Claude
+                        && event.device_id == settings.local_device_id
+                })
             {
                 let totals = claude_activity
                     .entry(event.account_id.unwrap_or_else(|| "default".into()))
@@ -547,22 +535,21 @@ impl TokenMeterState {
             .into_iter()
             .filter(|value| provider.is_none_or(|filter| filter == *value))
         {
-            for mut profile in settings.profiles(provider) {
-                let mut status: LocalAccountStatus = cache
-                    .provider_value(provider, &profile.id)
-                    .map_err(string_error)?
-                    .unwrap_or_default();
-                let mut history = if status.config_key.is_some()
+            let cli = (provider == AccountProvider::Antigravity).then(antigravity_cli);
+            for mut profile in cli.into_iter().chain(settings.profiles(provider)) {
+                let (status, mut history) = cache
+                    .provider_reading(provider, &profile.id, since)
+                    .map_err(string_error)?;
+                let mut status = status.unwrap_or_default();
+                if (status.config_key.is_some() || profile.auth_revision.is_some())
                     && status.config_key != self.profile_config_key(&settings, &profile)
                 {
                     status = LocalAccountStatus::default();
-                    LimitHistory::new()
-                } else {
-                    cache
-                        .provider_history(provider, &profile.id, since)
-                        .map_err(string_error)?
-                };
-                let key = profile_key(&profile, &status, &settings.local_device_id);
+                    history.clear();
+                }
+                let key = (profile.id != ANTIGRAVITY_CLI)
+                    .then(|| profile_key(&profile, &status, &settings.local_device_id))
+                    .flatten();
                 if let Some(key) = key.map(|key| (provider, key))
                     && let Some((remote, _)) = shared.get(&key)
                 {
@@ -579,10 +566,19 @@ impl TokenMeterState {
                 if let Some(identity) = status.codex_identity.as_ref() {
                     profile.email.clone_from(&identity.email);
                     profile.external_account_id.clone_from(&identity.account_id);
+                    profile.external_user_id.clone_from(&identity.user_id);
                     profile.plan_type.clone_from(&identity.plan_type);
+                    profile.workspace_name.clone_from(&identity.workspace_name);
                 } else if let Some(claude) = status.claude.as_ref() {
                     profile.email.clone_from(&claude.email);
                     profile.plan_type.clone_from(&claude.subscription_type);
+                }
+                if provider == AccountProvider::Antigravity
+                    && profile.id == "default"
+                    && status.limits.is_none()
+                    && history.is_empty()
+                {
+                    continue;
                 }
                 let activity = (provider == AccountProvider::Claude).then(|| {
                     let (short, weekly) = claude_activity
@@ -628,7 +624,7 @@ impl TokenMeterState {
         Ok(ProviderAccounts {
             accounts: views,
             active_accounts: settings.active_accounts.clone(),
-            antigravity_active_login_id: active_ag(&settings).into(),
+            refresh_error: None,
         })
     }
 }
@@ -662,16 +658,31 @@ fn profile_key(
         AccountProvider::Claude => None,
         AccountProvider::Codex => {
             let identity = status.codex_identity.as_ref();
-            let external = identity
-                .and_then(|identity| identity.account_id.as_deref().or(identity.email.as_deref()))
-                .or(profile.external_account_id.as_deref())
-                .or(profile.email.as_deref());
+            let workspace = identity
+                .and_then(|identity| identity.account_id.as_deref())
+                .or(profile.external_account_id.as_deref());
+            let user = identity
+                .and_then(|identity| identity.user_id.as_deref())
+                .or(profile.external_user_id.as_deref());
+            let verified_key = verified_account_key(user, workspace);
+            let legacy_key = if profile.registered {
+                None
+            } else {
+                // Preserve keys produced before the CLI exposed the user and workspace separately.
+                workspace.filter(|_| user.is_none()).or_else(|| {
+                    identity
+                        .and_then(|identity| identity.email.as_deref())
+                        .or(profile.email.as_deref())
+                })
+            };
             Some(sync_account_key(
                 provider,
                 profile
                     .sync_key
                     .as_deref()
-                    .or(external)
+                    .filter(|_| profile.auth_revision.is_none())
+                    .or(legacy_key)
+                    .or(verified_key.as_deref())
                     .unwrap_or(&format!("{device_id}:{}", profile.id)),
             ))
         }
@@ -696,10 +707,14 @@ pub async fn token_meter_provider_accounts(
 ) -> Result<ProviderAccounts, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<TokenMeterState>();
-        if refresh.unwrap_or(false) {
-            state.sample_providers(provider, false)?;
-        }
-        state.provider_accounts(provider)
+        let refresh_error = if refresh.unwrap_or(false) {
+            state.sample_providers(provider, false).err()
+        } else {
+            None
+        };
+        let mut accounts = state.provider_accounts(provider)?;
+        accounts.refresh_error = refresh_error;
+        Ok(accounts)
     })
     .await
     .map_err(string_error)?
@@ -731,104 +746,35 @@ pub fn token_meter_select_account(
 }
 
 #[tauri::command(async)]
-pub fn token_meter_add_account(
+pub fn token_meter_connect_account(
     state: State<'_, TokenMeterState>,
     provider: AccountProvider,
-    label: String,
-    data_dir: Option<String>,
-    create_managed: Option<bool>,
-    sync_key: Option<String>,
+    data_dir: String,
 ) -> Result<ProviderAccountProfile, String> {
-    state.add_profile(provider, label, data_dir, create_managed, sync_key)
+    if provider == AccountProvider::Antigravity {
+        return Err("Antigravity uses the current CLI login.".into());
+    }
+    let directory = checked_path(Some(data_dir), PathKind::Directory)?
+        .ok_or("Choose an account configuration directory.")?;
+    let directory = checked_profile_directory(Path::new(&directory))?;
+    let account = new_profile(provider, directory, false);
+    state.commit_profile(account, || false)
 }
 
-impl TokenMeterState {
-    fn add_profile(
-        &self,
-        provider: AccountProvider,
-        label: String,
-        data_dir: Option<String>,
-        create_managed: Option<bool>,
-        sync_key: Option<String>,
-    ) -> Result<ProviderAccountProfile, String> {
-        let label = label_text(&label)?;
-        let sync_key = sync_key
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .map(label_text)
-            .transpose()?;
-        self.change_profiles(true, |settings| {
-            let id = Uuid::new_v4().to_string();
-            let managed = create_managed.unwrap_or(false);
-            let data_dir = checked_path(data_dir, PathKind::Directory)?;
-            if managed && (data_dir.is_some() || provider == AccountProvider::Antigravity) {
-                return Err(
-                    "Managed folders are available for Codex and Claude Code profiles.".into(),
-                );
-            }
-            let data_dir = if managed {
-                let root = self.data_dir.join("profiles").join(provider.as_str());
-                let path = root.join(&id);
-                if settings
-                    .sync_folder_path
-                    .as_deref()
-                    .is_some_and(|folder| profile_overlaps_sync(&root, Path::new(folder)))
-                {
-                    return Err(
-                        "Account folders must be outside the TokenMeter sync folder.".into(),
-                    );
-                }
-                let mut builder = fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder
-                    .recursive(true)
-                    .create(&path)
-                    .map_err(string_error)?;
-                Some(path.to_string_lossy().into_owned())
-            } else {
-                data_dir
-            };
-            if provider != AccountProvider::Antigravity && data_dir.is_none() {
-                return Err("Choose the account’s existing configuration folder.".into());
-            }
-            if let Some(path) = &data_dir {
-                let path = checked_profile_directory(Path::new(path))?;
-                if settings.profiles(provider).any(|other| {
-                    self.profile_dir(settings, &other)
-                        .and_then(|other| fs::canonicalize(other).ok())
-                        .is_some_and(|other| crate::platform_paths_equal(&other, &path))
-                }) {
-                    return Err("This folder is already connected to a profile.".into());
-                }
-                if settings
-                    .sync_folder_path
-                    .as_deref()
-                    .is_some_and(|folder| profile_overlaps_sync(&path, Path::new(folder)))
-                {
-                    return Err(
-                        "Account folders must be outside the TokenMeter sync folder.".into(),
-                    );
-                }
-            }
-            let account = ProviderAccountProfile {
-                id,
-                provider,
-                label,
-                data_dir,
-                managed,
-                sync_key,
-                ..ProviderAccountProfile::default_for(provider)
-            };
-            settings
-                .active_accounts
-                .insert(provider, account.id.clone());
-            settings.accounts.push(account.clone());
-            Ok(account)
-        })
+fn new_profile(
+    provider: AccountProvider,
+    directory: PathBuf,
+    managed: bool,
+) -> ProviderAccountProfile {
+    let id = Uuid::new_v4().to_string();
+    ProviderAccountProfile {
+        label: format!("Account {}", &id[..8]),
+        id,
+        provider,
+        data_dir: Some(directory.to_string_lossy().into_owned()),
+        managed,
+        registered: true,
+        ..ProviderAccountProfile::default_for(provider)
     }
 }
 
@@ -839,34 +785,275 @@ fn checked_profile_directory(path: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "The account folder is unavailable.".into())
 }
 
-#[tauri::command(async)]
-pub fn token_meter_rename_account(
-    state: State<'_, TokenMeterState>,
+fn profile_for_sample(
+    settings: &TokenMeterSettings,
     provider: AccountProvider,
-    account_id: String,
-    label: String,
-) -> Result<(), String> {
-    state.with_profile(provider, &account_id, |profile| {
-        profile.label = label_text(&label)?;
-        Ok(())
-    })
+    id: &str,
+) -> Option<ProviderAccountProfile> {
+    if provider == AccountProvider::Antigravity && id != ANTIGRAVITY_CLI {
+        return None;
+    }
+    profile(settings, provider, id).ok()
 }
 
-#[tauri::command(async)]
-pub fn token_meter_set_account_sync_key(
-    state: State<'_, TokenMeterState>,
-    provider: AccountProvider,
-    account_id: String,
-    sync_key: Option<String>,
-) -> Result<(), String> {
-    state.with_profile(provider, &account_id, |profile| {
-        profile.sync_key = sync_key
+fn verified_account_key(user: Option<&str>, workspace: Option<&str>) -> Option<String> {
+    let (user, workspace) = user.zip(workspace)?;
+    if user.is_empty() || workspace.is_empty() {
+        return None;
+    }
+    Some(format!("user-workspace:{}:{user}:{workspace}", user.len()))
+}
+
+fn same_verified_account(a: &ProviderAccountProfile, b: &ProviderAccountProfile) -> bool {
+    let key = |profile: &ProviderAccountProfile| {
+        verified_account_key(
+            profile.external_user_id.as_deref(),
+            profile.external_account_id.as_deref(),
+        )
+    };
+    key(a).is_some_and(|account| key(b).as_ref() == Some(&account))
+}
+
+impl TokenMeterState {
+    fn verify_profile_folder(
+        &self,
+        settings: &TokenMeterSettings,
+        profile: &ProviderAccountProfile,
+        path: &Path,
+    ) -> Result<(), String> {
+        if settings
+            .sync_folder_path
             .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .map(label_text)
-            .transpose()?;
+            .is_some_and(|folder| profile_overlaps_sync(path, Path::new(folder)))
+        {
+            return Err("Account folders must be outside the TokenMeter sync folder.".into());
+        }
+        if AccountProvider::ALL
+            .into_iter()
+            .flat_map(|provider| settings.profiles(provider))
+            .filter(|other| other.provider != profile.provider || other.id != profile.id)
+            .any(|other| {
+                self.profile_dir(settings, &other)
+                    .is_some_and(|folder| profile_overlaps_sync(path, &folder))
+            })
+        {
+            return Err("This folder overlaps another account folder.".into());
+        }
         Ok(())
-    })
+    }
+
+    fn commit_profile(
+        &self,
+        account: ProviderAccountProfile,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<ProviderAccountProfile, String> {
+        // A scan can finish with its existing roots while the new profile is saved.
+        self.change_profiles(false, |settings| {
+            if cancelled() {
+                return Err(LOGIN_CANCELLED.into());
+            }
+            let provider = account.provider;
+            let path = Path::new(
+                account
+                    .data_dir
+                    .as_deref()
+                    .ok_or("The account folder is unavailable.")?,
+            );
+            self.verify_profile_folder(settings, &account, path)?;
+            let cache = (account.external_user_id.is_some()
+                && account.external_account_id.is_some()
+                && self.cache_path().is_file())
+            .then(|| TokenEventCache::open_or_create(&self.cache_path()).ok())
+            .flatten();
+            let existing = settings.profiles(provider).find(|profile| {
+                let mut identity = profile.clone();
+                if let Some(status) = cache
+                    .as_ref()
+                    .and_then(|cache| {
+                        cache
+                            .provider_value::<LocalAccountStatus>(provider, &profile.id)
+                            .ok()
+                            .flatten()
+                    })
+                    .filter(|status| {
+                        status.config_key == self.profile_config_key(settings, profile)
+                    })
+                    && let Some(codex) = status.codex_identity
+                {
+                    identity.external_account_id = codex.account_id;
+                    identity.external_user_id = codex.user_id;
+                }
+                same_verified_account(&identity, &account)
+            });
+            if let Some(existing) = existing {
+                settings
+                    .active_accounts
+                    .insert(provider, existing.id.clone());
+                return Ok(existing);
+            }
+            settings
+                .active_accounts
+                .insert(provider, account.id.clone());
+            settings.accounts.push(account.clone());
+            Ok(account)
+        })
+    }
+
+    fn authenticate_profile(
+        &self,
+        provider: AccountProvider,
+        account_id: Option<&str>,
+        cancelled: impl Fn() -> bool + Copy,
+        progress: impl Fn(&'static str),
+    ) -> Result<ProviderAccountProfile, String> {
+        let settings = self.load_settings()?;
+        let root = self.data_dir.join("profiles").join(provider.as_str());
+        let pending;
+        let mut account = if let Some(id) = account_id {
+            let account = profile(&settings, provider, id)?;
+            if id == "default" || !account.managed {
+                return Err("Only accounts added in TokenMeter can be signed in here.".into());
+            }
+            pending = None;
+            account
+        } else {
+            fs::create_dir_all(&root).map_err(string_error)?;
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("account-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(fs::Permissions::from_mode(0o700));
+            }
+            let directory = builder.tempdir_in(&root).map_err(string_error)?;
+            let profile = new_profile(provider, directory.path().to_owned(), true);
+            pending = Some(directory);
+            profile
+        };
+        let path = checked_profile_directory(Path::new(
+            account
+                .data_dir
+                .as_deref()
+                .ok_or("The account folder is unavailable.")?,
+        ))?;
+        let root = checked_profile_directory(&root)?;
+        if path
+            .parent()
+            .is_none_or(|parent| !crate::platform_paths_equal(parent, &root))
+            || [self.home_dir.join(".codex"), self.home_dir.join(".claude")]
+                .iter()
+                .any(|folder| profile_overlaps_sync(&path, folder))
+        {
+            return Err("Choose a TokenMeter-managed account folder.".into());
+        }
+        self.verify_profile_folder(&settings, &account, &path)?;
+        let lock = self.lock_file(&format!("{}.lock", account_file_key(provider, &account.id)))?;
+        lock.lock().map_err(string_error)?;
+        progress("browser");
+        let sign_in = match provider {
+            AccountProvider::Codex => {
+                login_codex_account(self.account_executable(&settings), &path, cancelled)
+            }
+            AccountProvider::Claude => claude_account::login_claude_account(
+                settings.claude_executable_path.as_deref().map(OsStr::new),
+                &self.home_dir,
+                &path,
+                cancelled,
+            ),
+            AccountProvider::Antigravity => {
+                return Err("Antigravity uses the current CLI login.".into());
+            }
+        };
+        if cancelled() {
+            return Err(LOGIN_CANCELLED.into());
+        }
+        sign_in?;
+        progress("verify");
+        let previous = account.clone();
+        account.email = None;
+        account.workspace_name = None;
+        account.plan_type = None;
+        account.external_account_id = None;
+        account.external_user_id = None;
+        let timeout = Duration::from_secs(5);
+        let mut confirmed = false;
+        for _ in 0..2 {
+            if cancelled() {
+                return Err(LOGIN_CANCELLED.into());
+            }
+            match provider {
+                AccountProvider::Codex => {
+                    if let Ok(result) = fetch_codex_profile(
+                        self.account_executable(&settings),
+                        Some(&path),
+                        true,
+                        timeout,
+                    ) && !result.signed_out
+                    {
+                        if let Some(identity) = result.identity {
+                            account.email = identity.email;
+                            account.plan_type = identity.plan_type;
+                            account.workspace_name = identity.workspace_name;
+                            account.external_account_id = identity.account_id;
+                            account.external_user_id = identity.user_id;
+                            confirmed = true;
+                            if account.external_account_id.is_some()
+                                && account.external_user_id.is_some()
+                            {
+                                break;
+                            }
+                        }
+                        confirmed |= result.usage.is_ok();
+                    }
+                }
+                AccountProvider::Claude => {
+                    if let Ok(status) = claude_account::fetch(
+                        settings.claude_executable_path.as_deref().map(OsStr::new),
+                        &self.home_dir,
+                        &path,
+                        timeout,
+                    ) && status.logged_in
+                    {
+                        account.email = status.email;
+                        account.plan_type = status.subscription_type;
+                        confirmed = true;
+                        break;
+                    }
+                }
+                AccountProvider::Antigravity => unreachable!(),
+            }
+        }
+        if cancelled() {
+            return Err(LOGIN_CANCELLED.into());
+        }
+        if !confirmed {
+            return Err("Sign-in finished, but the CLI could not confirm the account.".into());
+        }
+        if let Some(pending) = pending {
+            let saved = self.commit_profile(account.clone(), cancelled)?;
+            if saved.id == account.id {
+                let _kept_path = pending.keep();
+            }
+            return Ok(saved);
+        }
+        self.change_profiles(false, |settings| {
+            let stored = settings
+                .accounts
+                .iter_mut()
+                .find(|stored| stored.provider == provider && stored.id == account.id)
+                .ok_or("The local account was removed during sign-in.")?;
+            if stored != &previous {
+                return Err("The local account changed during sign-in.".into());
+            }
+            account.registered = true;
+            if provider == AccountProvider::Codex && !same_verified_account(&account, &previous) {
+                // A new credential with uncertain identity must have a fresh history.
+                account.auth_revision = Some(Uuid::new_v4().to_string());
+            }
+            *stored = account.clone();
+            Ok(account)
+        })
+    }
 }
 
 #[tauri::command(async)]
@@ -880,11 +1067,13 @@ pub fn token_meter_remove_account(
 
 impl TokenMeterState {
     fn remove_profile(&self, provider: AccountProvider, account_id: String) -> Result<(), String> {
-        self.account_access()?;
-        if account_id == "default" {
-            return Err("The default profile comes from Data Sources.".into());
+        if account_id == "default" || account_id == ANTIGRAVITY_CLI {
+            return Err("The system account comes from Data Sources.".into());
         }
-        cancel_login(self, provider, &account_id)?;
+        let login_lock = self.lock_file("provider-login.lock")?;
+        login_lock
+            .try_lock()
+            .map_err(|_| "Wait for sign-in to finish before removing an account.")?;
         self.change_profiles(true, |settings| {
             profile(settings, provider, &account_id)?;
             settings
@@ -893,118 +1082,86 @@ impl TokenMeterState {
             if settings.active_accounts.get(&provider) == Some(&account_id) {
                 settings.active_accounts.remove(&provider);
             }
-            if provider == AccountProvider::Antigravity
-                && settings.antigravity_active_login_id.as_ref() == Some(&account_id)
-            {
-                settings.antigravity_active_login_id = Some(String::new());
-            }
             Ok(())
         })
     }
 }
 
 #[tauri::command(async)]
-pub fn token_meter_set_antigravity_active_login(
+pub fn token_meter_cancel_account_login(
     state: State<'_, TokenMeterState>,
-    account_id: String,
-) -> Result<(), String> {
-    state.bind_antigravity_login(account_id)
-}
-
-impl TokenMeterState {
-    fn bind_antigravity_login(&self, account_id: String) -> Result<(), String> {
-        self.change_profiles(false, |settings| {
-            profile(settings, AccountProvider::Antigravity, &account_id)?;
-            settings.antigravity_active_login_id = Some(account_id.clone());
-            Ok(())
-        })?;
-        self.force_account_sample(AccountProvider::Antigravity, &account_id)
-    }
-}
-
-fn cancel_login(
-    state: &TokenMeterState,
-    provider: AccountProvider,
-    id: &str,
+    attempt_id: Uuid,
 ) -> Result<(), String> {
     state.account_access()?;
     if let Some(flag) = state
         .account_logins
         .lock()
         .map_err(string_error)?
-        .get(&(provider, id.into()))
+        .get(&attempt_id)
     {
         flag.store(true, Ordering::Release);
     }
     Ok(())
 }
 
-#[tauri::command(async)]
-pub fn token_meter_cancel_account_login(
-    state: State<'_, TokenMeterState>,
-    provider: AccountProvider,
-    account_id: String,
-) -> Result<(), String> {
-    cancel_login(&state, provider, &account_id)
-}
-
 #[tauri::command]
 pub async fn token_meter_login_account(
     app: AppHandle,
     provider: AccountProvider,
-    account_id: String,
-) -> Result<(), String> {
+    account_id: Option<String>,
+    attempt_id: Uuid,
+    progress: Channel<&'static str>,
+) -> Result<ProviderAccountProfile, String> {
     let state = app.state::<TokenMeterState>();
     state.account_access()?;
     if provider == AccountProvider::Antigravity {
-        return Err("Sign in using Antigravity and bind the active login to a profile.".into());
+        return Err("Antigravity uses the current CLI login.".into());
     }
-    let settings = state.load_settings()?;
-    let profile = profile(&settings, provider, &account_id)?;
-    let path = state
-        .profile_dir(&settings, &profile)
-        .ok_or("The account folder is unavailable.")?;
-    if let Some(folder) = settings.sync_folder_path.as_deref()
-        && profile_overlaps_sync(&path, Path::new(folder))
-    {
-        return Err("Account folders must be outside the TokenMeter sync folder.".into());
-    }
-    let key = (provider, account_id);
     let flag = Arc::new(AtomicBool::new(false));
     {
         let mut logins = state.account_logins.lock().map_err(string_error)?;
-        if logins.contains_key(&key) {
-            return Err("Login is already in progress.".into());
+        if !logins.is_empty() {
+            return Err("Sign-in is already in progress.".into());
         }
-        logins.insert(key.clone(), flag.clone());
+        logins.insert(attempt_id, flag.clone());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<TokenMeterState>();
-        let cancelled = || flag.load(Ordering::Acquire);
-        let result = match provider {
-            AccountProvider::Codex => {
-                login_codex_account(state.account_executable(&settings), &path, cancelled)
-            }
-            AccountProvider::Claude => claude_account::login_claude_account(
-                settings.claude_executable_path.as_deref().map(OsStr::new),
-                &state.home_dir,
-                &path,
-                cancelled,
-            ),
-            AccountProvider::Antigravity => unreachable!(),
-        };
+        let result = (|| {
+            let lock = state.lock_file("provider-login.lock")?;
+            lock.try_lock()
+                .map_err(|_| "Sign-in is already in progress in another window.")?;
+            state.authenticate_profile(
+                provider,
+                account_id.as_deref(),
+                || flag.load(Ordering::Acquire),
+                |phase| {
+                    let _ = progress.send(phase);
+                },
+            )
+        })();
         state
             .account_logins
             .lock()
             .map_err(string_error)?
-            .remove(&key);
-        if result.is_ok() {
-            state.force_account_sample(provider, &key.1)?;
-        }
+            .remove(&attempt_id);
         result
     })
     .await
     .map_err(string_error)?
+}
+
+#[tauri::command(async)]
+pub fn token_meter_refresh_provider_account(
+    state: State<'_, TokenMeterState>,
+    provider: AccountProvider,
+    account_id: String,
+) -> Result<(), String> {
+    state.account_access()?;
+    let settings = state.load_settings()?;
+    let account = profile_for_sample(&settings, provider, &account_id)
+        .ok_or("This account has no live connection on this device.")?;
+    state.sample_profile(&settings, &account, true)
 }
 
 #[cfg(test)]
@@ -1022,77 +1179,210 @@ mod tests {
     }
 
     #[test]
-    fn manages_profiles_binds_antigravity_and_keeps_managed_folders() {
+    fn profile_removal_keeps_folder_and_verified_duplicates_share_a_selection() {
         let root = tempfile::tempdir().unwrap();
         let state = state(root.path(), "Mac");
-        let codex = state
-            .add_profile(
-                AccountProvider::Codex,
-                "Work".into(),
-                None,
-                Some(true),
-                None,
-            )
-            .unwrap();
-        let path = PathBuf::from(codex.data_dir.as_deref().unwrap());
-        assert!(path.is_dir());
-        assert!(
-            state
-                .add_profile(
-                    AccountProvider::Codex,
-                    "Duplicate".into(),
-                    codex.data_dir.clone(),
-                    None,
-                    None
-                )
-                .is_err()
+        let folder = root.path().join("account");
+        fs::create_dir(&folder).unwrap();
+        let mut codex = new_profile(AccountProvider::Codex, folder.clone(), true);
+        codex.external_account_id = Some("fixture-first-workspace-id".into());
+        codex.external_user_id = Some("fixture-user".into());
+        codex.workspace_name = Some("First".into());
+        let collector = state.lock_file("collector.lock").unwrap();
+        collector.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let state = &state;
+            let profile = codex.clone();
+            scope.spawn(move || send.send(state.commit_profile(profile, || false)).unwrap());
+            let registered = receive.recv_timeout(Duration::from_secs(2));
+            drop(collector);
+            registered
+                .expect("registration waited for collection")
+                .unwrap();
+        });
+
+        let duplicate = root.path().join("duplicate");
+        fs::create_dir(&duplicate).unwrap();
+        let mut account = new_profile(AccountProvider::Codex, duplicate, true);
+        account
+            .external_account_id
+            .clone_from(&codex.external_account_id);
+        account.external_user_id.clone_from(&codex.external_user_id);
+        account.workspace_name.clone_from(&codex.workspace_name);
+        assert_eq!(
+            state.commit_profile(account.clone(), || false).unwrap().id,
+            codex.id
+        );
+
+        account.workspace_name = Some("Second".into());
+        account.external_account_id = Some("fixture-second-workspace-id".into());
+        assert!(state.commit_profile(account.clone(), || true).is_err());
+        assert_eq!(state.load_settings().unwrap().accounts.len(), 1);
+        let empty_status = LocalAccountStatus::default();
+        assert_ne!(
+            profile_key(&codex, &empty_status, "mac"),
+            profile_key(&account, &empty_status, "mac")
+        );
+        assert_eq!(
+            state.commit_profile(account.clone(), || false).unwrap().id,
+            account.id
         );
         assert_eq!(
             state.load_settings().unwrap().active_accounts[&AccountProvider::Codex],
-            codex.id
+            account.id
         );
-        state
-            .with_profile(AccountProvider::Codex, &codex.id, |profile| {
-                profile.label = "Renamed".into();
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            profile(
-                &state.load_settings().unwrap(),
-                AccountProvider::Codex,
-                &codex.id
-            )
-            .unwrap()
-            .label,
-            "Renamed"
+        assert!(
+            state
+                .commit_profile(
+                    new_profile(AccountProvider::Codex, folder.clone(), false),
+                    || false
+                )
+                .is_err()
         );
+
         state
             .remove_profile(AccountProvider::Codex, codex.id)
             .unwrap();
-        assert!(path.is_dir());
+        assert!(folder.is_dir());
         assert!(
-            !state
-                .load_settings()
-                .unwrap()
-                .active_accounts
-                .contains_key(&AccountProvider::Codex)
-        );
-        let ag = state
-            .add_profile(
+            profile_for_sample(
+                &state.load_settings().unwrap(),
                 AccountProvider::Antigravity,
-                "Work".into(),
+                "default"
+            )
+            .is_none()
+        );
+        assert!(
+            profile_for_sample(
+                &state.load_settings().unwrap(),
+                AccountProvider::Antigravity,
+                ANTIGRAVITY_CLI
+            )
+            .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_login_provisions_an_isolated_profile_before_publication() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path(), "Mac");
+        let default = state.home_dir.join(".codex");
+        fs::create_dir_all(&default).unwrap();
+        fs::write(default.join("sentinel"), "default").unwrap();
+        let executable = root.path().join("codex");
+        fs::write(&executable, r#"#!/bin/sh
+test "$1" = "-c" && test "$2" = cli_auth_credentials_store=file || exit 2
+case "$CODEX_HOME" in */profiles/codex/account-*) ;; *) exit 3;; esac
+case "$3" in
+login) touch "$CODEX_HOME/test-auth";;
+app-server)
+    test -f "$CODEX_HOME/test-auth" || exit 4
+    read -r line
+    case "$line" in *'"experimentalApi":true'*) ;; *) exit 6;; esac
+    printf '%s
+' '{"id":1,"result":{}}'
+    read -r line
+    read -r line
+    read -r line
+    printf '%s
+' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":72,"windowDurationMins":300,"resetsAt":1798000000}}}}'
+    sleep 0.2
+    printf '%s
+' '{"id":3,"result":{"account":{"type":"chatgpt","email":"fixture@example.test","workspaceName":"Test"},"userId":"fixture-user","workspaceRouting":{"chatgptAccountId":"fixture-workspace"}}}'
+    ;;
+*) exit 5;;
+esac
+"#).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        state
+            .with_settings(|settings| {
+                settings.codex_executable_path = Some(executable.to_string_lossy().into_owned());
+                settings.save(&state.settings_path()).map_err(string_error)
+            })
+            .unwrap();
+        assert!(
+            state
+                .authenticate_profile(AccountProvider::Codex, Some("default"), || false, |_| {})
+                .is_err()
+        );
+        let cancelled = AtomicBool::new(false);
+        assert!(
+            state
+                .authenticate_profile(
+                    AccountProvider::Codex,
+                    None,
+                    || cancelled.load(Ordering::Acquire),
+                    |_| {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                )
+                .is_err()
+        );
+        assert!(state.load_settings().unwrap().accounts.is_empty());
+
+        let account = state
+            .authenticate_profile(
+                AccountProvider::Codex,
                 None,
-                None,
-                Some("paired".into()),
+                || false,
+                |_| {
+                    assert!(state.load_settings().unwrap().accounts.is_empty());
+                },
             )
             .unwrap();
-        state.bind_antigravity_login(ag.id.clone()).unwrap();
-        assert_eq!(active_ag(&state.load_settings().unwrap()), ag.id);
-        state
-            .remove_profile(AccountProvider::Antigravity, ag.id)
+        assert_eq!(account.email.as_deref(), Some("fixture@example.test"));
+        assert_eq!(account.workspace_name.as_deref(), Some("Test"));
+        assert_eq!(account.external_user_id.as_deref(), Some("fixture-user"));
+        assert_eq!(
+            account.external_account_id.as_deref(),
+            Some("fixture-workspace")
+        );
+        assert_eq!(
+            fs::metadata(account.data_dir.as_deref().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        let duplicate = state
+            .authenticate_profile(AccountProvider::Codex, None, || false, |_| {})
             .unwrap();
-        assert_eq!(active_ag(&state.load_settings().unwrap()), "");
+        assert_eq!(duplicate.id, account.id);
+        assert_eq!(state.load_settings().unwrap().accounts.len(), 1);
+        assert_eq!(
+            fs::read_dir(state.data_dir.join("profiles/codex"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(default.join("sentinel")).unwrap(),
+            "default"
+        );
+        assert!(!default.join("test-auth").exists());
+        let settings = state.load_settings().unwrap();
+        state.sample_profile(&settings, &account, true).unwrap();
+        let view = state
+            .provider_accounts(Some(AccountProvider::Codex))
+            .unwrap();
+        assert_eq!(view.active_accounts[&AccountProvider::Codex], account.id);
+        assert_eq!(
+            view.accounts
+                .iter()
+                .find(|entry| entry.profile.id == account.id)
+                .unwrap()
+                .status
+                .limits
+                .as_ref()
+                .unwrap()
+                .windows[0]
+                .used_percent,
+            72
+        );
     }
 
     #[test]
@@ -1105,12 +1395,10 @@ mod tests {
         for host in [&mac, &win] {
             host.with_settings(|settings| {
                 settings.sync_folder_path = Some(folder.to_string_lossy().into_owned());
+                let mut legacy = ProviderAccountProfile::default_for(AccountProvider::Antigravity);
+                legacy.sync_key = Some("same-account".into());
+                settings.accounts.push(legacy);
                 settings.save(&host.settings_path()).map_err(string_error)
-            })
-            .unwrap();
-            host.with_profile(AccountProvider::Antigravity, "default", |profile| {
-                profile.sync_key = Some("same-account".into());
-                Ok(())
             })
             .unwrap();
         }
@@ -1143,7 +1431,7 @@ mod tests {
                 }],
             )]);
             cache
-                .record_provider(provider, id, at, &status, &history)
+                .record_provider(provider, id, at, &status, &history, false)
                 .unwrap();
         };
         sample(&mac, AccountProvider::Antigravity, "default", minute, 20);
@@ -1154,22 +1442,21 @@ mod tests {
             minute + ChronoDuration::seconds(10),
             60,
         );
-        let remote = win
-            .add_profile(
-                AccountProvider::Codex,
-                "Windows only".into(),
-                None,
-                Some(true),
-                None,
-            )
-            .unwrap();
+        let remote_folder = root.path().join("windows-profile");
+        fs::create_dir(&remote_folder).unwrap();
+        let mut remote = new_profile(AccountProvider::Codex, remote_folder, true);
+        remote.label = "Windows only".into();
+        let remote = win.commit_profile(remote, || false).unwrap();
         sample(&win, AccountProvider::Codex, &remote.id, minute, 35);
         win.collect_usage().unwrap();
 
         let accounts = mac.provider_accounts(None).unwrap().accounts;
         let ag = accounts
             .iter()
-            .find(|account| account.profile.provider == AccountProvider::Antigravity)
+            .find(|account| {
+                account.profile.provider == AccountProvider::Antigravity
+                    && account.profile.id == "default"
+            })
             .unwrap();
         assert_eq!(ag.history["weekly"].len(), 1);
         assert_eq!(ag.history["weekly"][0].used_percent, 60);
@@ -1204,17 +1491,12 @@ mod tests {
         assert!(state.sample_providers(None, false).is_err());
         assert!(
             state
-                .add_profile(
-                    AccountProvider::Codex,
-                    "Work".into(),
-                    None,
-                    Some(true),
-                    None
+                .commit_profile(
+                    new_profile(AccountProvider::Codex, root.path().into(), true),
+                    || false
                 )
                 .is_err()
         );
-        assert!(state.bind_antigravity_login("default".into()).is_err());
-        assert!(cancel_login(&state, AccountProvider::Claude, "default").is_err());
         assert!(!state.cache_path().exists());
     }
 }

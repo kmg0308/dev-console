@@ -222,6 +222,7 @@ impl DeviceLimits {
                         account.snapshot.fetched_at,
                         &entry.snapshot,
                         &account.history,
+                        false,
                     )
                     .is_ok()
                     && let Ok(history) = cache.provider_history(account.provider, &id, since)
@@ -241,6 +242,7 @@ impl DeviceLimits {
                         device: metadata,
                     },
                     &LimitHistory::new(),
+                    false,
                 );
             }
         }
@@ -297,6 +299,7 @@ mod tests {
         let local = LocalAccountStatus {
             codex_identity: Some(CodexAccountIdentity {
                 account_id: Some("private-account".into()),
+                user_id: Some("private-user".into()),
                 email: Some("private@example.test".into()),
                 plan_type: None,
                 workspace_name: None,

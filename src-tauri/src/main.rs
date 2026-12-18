@@ -294,17 +294,13 @@ fn main() {
         #[cfg(feature = "token-meter")]
         token_meter::providers::token_meter_select_account,
         #[cfg(feature = "token-meter")]
-        token_meter::providers::token_meter_add_account,
+        token_meter::providers::token_meter_connect_account,
         #[cfg(feature = "token-meter")]
         token_meter::providers::token_meter_login_account,
         #[cfg(feature = "token-meter")]
         token_meter::providers::token_meter_cancel_account_login,
         #[cfg(feature = "token-meter")]
-        token_meter::providers::token_meter_set_antigravity_active_login,
-        #[cfg(feature = "token-meter")]
-        token_meter::providers::token_meter_rename_account,
-        #[cfg(feature = "token-meter")]
-        token_meter::providers::token_meter_set_account_sync_key,
+        token_meter::providers::token_meter_refresh_provider_account,
         #[cfg(feature = "token-meter")]
         token_meter::providers::token_meter_remove_account,
         #[cfg(feature = "token-meter")]
@@ -317,6 +313,8 @@ fn main() {
         token_meter::token_meter_set_source_paths,
         #[cfg(feature = "token-meter")]
         token_meter::token_meter_set_show_full_numbers,
+        #[cfg(feature = "token-meter")]
+        token_meter::token_meter_cleanup_targets,
         #[cfg(feature = "token-meter")]
         token_meter::token_meter_cleanup_preview,
         #[cfg(feature = "token-meter")]

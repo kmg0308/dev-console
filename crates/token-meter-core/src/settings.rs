@@ -37,9 +37,17 @@ pub struct ProviderAccountProfile {
     pub label: String,
     pub data_dir: Option<String>,
     pub managed: bool,
+    #[serde(default)]
+    pub registered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_revision: Option<String>,
     pub email: Option<String>,
     pub plan_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
     pub external_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_user_id: Option<String>,
     pub sync_key: Option<String>,
 }
 
@@ -51,9 +59,13 @@ impl ProviderAccountProfile {
             label: "Default".into(),
             data_dir: None,
             managed: false,
+            registered: false,
+            auth_revision: None,
             email: None,
             plan_type: None,
+            workspace_name: None,
             external_account_id: None,
+            external_user_id: None,
             sync_key: None,
         }
     }
