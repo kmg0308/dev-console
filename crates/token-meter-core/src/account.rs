@@ -4,6 +4,16 @@ use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CodexAccountIdentity {
+    #[serde(alias = "chatgptAccountId")]
+    pub account_id: Option<String>,
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
+    pub workspace_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CodexRateLimitWindow {
     pub used_percent: i64,
     pub window_duration_minutes: i64,
@@ -32,7 +42,7 @@ pub struct CodexAccountUsage {
     pub fetched_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeeklyUsageSample {
     pub fetched_at: DateTime<Utc>,

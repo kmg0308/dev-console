@@ -7,7 +7,57 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountProvider {
+    Codex,
+    Antigravity,
+    Claude,
+}
+
+impl AccountProvider {
+    pub const ALL: [Self; 3] = [Self::Codex, Self::Antigravity, Self::Claude];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Claude => "claude",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountProfile {
+    pub id: String,
+    pub provider: AccountProvider,
+    pub label: String,
+    pub data_dir: Option<String>,
+    pub managed: bool,
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
+    pub external_account_id: Option<String>,
+    pub sync_key: Option<String>,
+}
+
+impl ProviderAccountProfile {
+    pub fn default_for(provider: AccountProvider) -> Self {
+        Self {
+            id: "default".into(),
+            provider,
+            label: "Default".into(),
+            data_dir: None,
+            managed: false,
+            email: None,
+            plan_type: None,
+            external_account_id: None,
+            sync_key: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,9 +77,39 @@ pub struct TokenMeterSettings {
     pub hermes_database_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_executable_path: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<ProviderAccountProfile>,
+    #[serde(default)]
+    pub active_accounts: BTreeMap<AccountProvider, String>,
+    #[serde(default)]
+    pub antigravity_active_login_id: Option<String>,
+    #[serde(default)]
+    pub antigravity_brain_path: Option<String>,
+    #[serde(default)]
+    pub antigravity_executable_path: Option<String>,
+    #[serde(default)]
+    pub claude_executable_path: Option<String>,
 }
 
 impl TokenMeterSettings {
+    pub fn profiles(
+        &self,
+        provider: AccountProvider,
+    ) -> impl Iterator<Item = ProviderAccountProfile> + '_ {
+        let default = self
+            .accounts
+            .iter()
+            .find(|account| account.provider == provider && account.id == "default")
+            .cloned()
+            .unwrap_or_else(|| ProviderAccountProfile::default_for(provider));
+        std::iter::once(default).chain(
+            self.accounts
+                .iter()
+                .filter(move |account| account.provider == provider && account.id != "default")
+                .cloned(),
+        )
+    }
+
     pub fn load_or_import(
         settings_path: &Path,
         legacy_plist_path: Option<&Path>,
@@ -60,6 +140,12 @@ impl TokenMeterSettings {
             claude_projects_path: None,
             hermes_database_path: None,
             codex_executable_path: None,
+            accounts: Default::default(),
+            active_accounts: Default::default(),
+            antigravity_active_login_id: Default::default(),
+            antigravity_brain_path: Default::default(),
+            antigravity_executable_path: Default::default(),
+            claude_executable_path: Default::default(),
         };
         settings.save(settings_path)?;
         Ok(settings)
@@ -98,7 +184,7 @@ impl TokenMeterSettings {
     pub fn load(path: &Path) -> Result<Self, SettingsError> {
         let mut settings: Self = serde_json::from_slice(&fs::read(path)?)?;
         match settings.schema_version {
-            1 | 2 | SETTINGS_SCHEMA_VERSION => {}
+            1 | 2 | 3 | SETTINGS_SCHEMA_VERSION => {}
             version => return Err(SettingsError::UnsupportedSchema(version)),
         }
         if settings.local_device_id.trim().is_empty() {
@@ -205,6 +291,30 @@ pub enum SettingsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_v3_paths_and_round_trips_all_provider_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, br#"{"schemaVersion":3,"showFullTokenNumbers":true,"localDeviceId":"old","codexHome":"/old","deviceColors":{"old":4}}"#).unwrap();
+        let mut settings = TokenMeterSettings::load(&path).unwrap();
+        assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(settings.codex_home.as_deref(), Some("/old"));
+        assert_eq!(settings.device_colors["old"], 4);
+        for provider in AccountProvider::ALL {
+            let profile = ProviderAccountProfile {
+                id: "work".into(),
+                label: "Work".into(),
+                sync_key: Some("work-key".into()),
+                ..ProviderAccountProfile::default_for(provider)
+            };
+            settings.accounts.push(profile);
+            settings.active_accounts.insert(provider, "work".into());
+        }
+        settings.antigravity_active_login_id = Some("work".into());
+        settings.save(&path).unwrap();
+        assert_eq!(TokenMeterSettings::load(&path).unwrap(), settings);
+    }
 
     #[test]
     fn device_colors_are_distinct_for_ten_and_stable_when_devices_are_added() {
@@ -340,6 +450,12 @@ mod tests {
             codex_home: Some("C:\\Users\\me\\.codex".into()),
             claude_projects_path: Some("C:\\Users\\me\\.claude\\projects".into()),
             hermes_database_path: Some("C:\\Users\\me\\.hermes\\state.db".into()),
+            accounts: Default::default(),
+            active_accounts: Default::default(),
+            antigravity_active_login_id: Default::default(),
+            antigravity_brain_path: Default::default(),
+            antigravity_executable_path: Default::default(),
+            claude_executable_path: Default::default(),
             codex_executable_path: Some("C:\\Program Files\\Codex\\codex.cmd".into()),
         };
 

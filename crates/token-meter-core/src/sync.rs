@@ -30,6 +30,8 @@ pub struct SyncLedgerRecord {
     pub project_hash: String,
     pub session_hash: String,
     pub usage: SyncUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 impl SyncLedgerRecord {
@@ -60,6 +62,7 @@ impl SyncLedgerRecord {
             project_hash: privacy_hash(project_path),
             session_hash: privacy_hash(session_id),
             usage,
+            account_id: None,
         }
     }
 
@@ -176,8 +179,17 @@ fn verified_direct_ledger_paths_with(
     devices: &Path,
     after_validation: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Vec<PathBuf>> {
+    verified_direct_paths(devices, "devices", "jsonl", after_validation)
+}
+
+pub(crate) fn verified_direct_paths(
+    devices: &Path,
+    collection: &str,
+    extension: &str,
+    after_validation: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Vec<PathBuf>> {
     let probe = devices.join(".enumeration");
-    let boundary = match LedgerBoundary::open_existing(&probe) {
+    let boundary = match LedgerBoundary::open_collection(&probe, false, collection) {
         Ok(boundary) => boundary,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let root = devices.parent().ok_or_else(|| {
@@ -200,7 +212,7 @@ fn verified_direct_ledger_paths_with(
             && entry
                 .path()
                 .extension()
-                .is_some_and(|extension| extension == "jsonl")
+                .is_some_and(|value| value == extension)
             && entry.file_type()?.is_file()
         {
             paths.push(entry.path());
@@ -209,6 +221,68 @@ fn verified_direct_ledger_paths_with(
     boundary.validate(&probe)?;
     paths.sort();
     Ok(paths)
+}
+
+pub(crate) fn limit_file_stamp(path: &Path) -> Result<Option<String>, SyncError> {
+    let boundary = LedgerBoundary::open_collection(path, false, "limits")?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.is_file() && macos_dataless_flags(metadata.st_flags()) {
+            boundary.validate(path)?;
+            return Ok(None);
+        }
+    }
+    let (file, identity) = open_regular_nofollow(path, OpenOptions::new().read(true))?;
+    let metadata = file.metadata()?;
+    boundary.validate_target(path, Some(identity))?;
+    Ok(Some(format!(
+        "{}:{}:{:?}",
+        identity.cache_token(),
+        metadata.len(),
+        metadata.modified()?
+    )))
+}
+
+pub(crate) fn read_limit_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, SyncError> {
+    let boundary = LedgerBoundary::open_collection(path, false, "limits")?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.is_file() && macos_dataless_flags(metadata.st_flags()) {
+            boundary.validate(path)?;
+            return Ok(None);
+        }
+    }
+    let (file, identity) = open_regular_nofollow(path, OpenOptions::new().read(true))?;
+    boundary.validate_target(path, Some(identity))?;
+    let mut data = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut data)?;
+    boundary.validate_target(path, Some(identity))?;
+    Ok((data.len() as u64 <= max_bytes).then_some(data))
+}
+
+pub(crate) fn write_limit_file(path: &Path, data: &[u8]) -> Result<(), SyncError> {
+    let boundary = LedgerBoundary::open_collection(path, true, "limits")?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        if fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && macos_dataless_flags(metadata.st_flags()))
+        {
+            return Ok(());
+        }
+    }
+    let existing = open_optional_regular_replace_probe(path)?;
+    replace_sync_file(
+        path,
+        existing,
+        &boundary,
+        || Ok(()),
+        |file| Ok(file.write_all(data)?),
+    )
 }
 
 fn verified_ledger_snapshot_with(
@@ -450,6 +524,18 @@ fn rewrite_local_ledger_v2_unlocked_with(
     boundary: &LedgerBoundary,
     before_replace: impl FnOnce() -> Result<(), SyncError>,
 ) -> Result<(), SyncError> {
+    replace_sync_file(path, existing, boundary, before_replace, |file| {
+        write_lines(file, records)
+    })
+}
+
+fn replace_sync_file(
+    path: &Path,
+    existing: Option<OpenedLedger>,
+    boundary: &LedgerBoundary,
+    before_replace: impl FnOnce() -> Result<(), SyncError>,
+    write: impl FnOnce(&mut fs::File) -> Result<(), SyncError>,
+) -> Result<(), SyncError> {
     let expected_identity = existing.as_ref().map(|opened| opened.identity);
     let temp = temporary_sibling(path);
     #[cfg(target_os = "windows")]
@@ -468,7 +554,7 @@ fn rewrite_local_ledger_v2_unlocked_with(
             owned_temp_identity = Some(temp_identity);
         }
         boundary.validate_target(&temp, Some(temp_identity))?;
-        write_lines(&mut file, records)?;
+        write(&mut file)?;
         file.sync_all()?;
         #[cfg(target_os = "macos")]
         let temp_probe = OpenedLedger {
@@ -935,13 +1021,21 @@ impl LedgerBoundary {
     }
 
     fn open_with(ledger_path: &Path, create_devices: bool) -> io::Result<Self> {
+        Self::open_collection(ledger_path, create_devices, "devices")
+    }
+
+    fn open_collection(
+        ledger_path: &Path,
+        create_devices: bool,
+        collection: &str,
+    ) -> io::Result<Self> {
         let devices_path = ledger_path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "sync ledger must be a direct child of a devices directory",
             )
         })?;
-        if devices_path.file_name() != Some(std::ffi::OsStr::new("devices")) {
+        if devices_path.file_name() != Some(std::ffi::OsStr::new(collection)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "sync ledger must be a direct child of a devices directory",

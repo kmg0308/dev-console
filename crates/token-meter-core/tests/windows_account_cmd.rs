@@ -8,12 +8,26 @@ fn main() {
         time::{Duration, Instant},
     };
     use token_meter_core::account_service::{
-        CodexAccountUsageServiceError, fetch_codex_account_usage,
+        CodexAccountUsageServiceError, fetch_codex_account_usage, fetch_codex_profile,
     };
 
     match env::args_os().nth(1).as_deref() {
         Some(mode) if mode == std::ffi::OsStr::new("--fixture") => {
             fixture();
+            return;
+        }
+        Some(mode) if mode == std::ffi::OsStr::new("--agy-fixture") => {
+            assert_eq!(env::args().skip(2).collect::<Vec<_>>(), ["usage", "--json"]);
+            println!(
+                "{}",
+                r#"{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.73}]}]}"#
+            );
+            return;
+        }
+        Some(mode) if mode == std::ffi::OsStr::new("--claude-fixture") => {
+            assert_eq!(env::args().skip(2).collect::<Vec<_>>(), ["auth", "status"]);
+            assert!(env::var_os("CLAUDE_CONFIG_DIR").is_some());
+            println!("{}", r#"{"loggedIn":true}"#);
             return;
         }
         Some(mode) if mode == std::ffi::OsStr::new("--hold") => {
@@ -27,18 +41,53 @@ fn main() {
 
     let directory = tempfile::tempdir().unwrap();
     let executable = env::current_exe().unwrap();
-    fs::write(
-        directory.path().join("codex.cmd"),
-        format!("@echo off\r\n\"{}\" --fixture %*\r\n", executable.display()),
-    )
-    .unwrap();
+    for (name, mode) in [
+        ("codex", "--fixture"),
+        ("agy", "--agy-fixture"),
+        ("claude", "--claude-fixture"),
+    ] {
+        fs::write(
+            directory.path().join(format!("{name}.cmd")),
+            format!("@echo off\r\n\"{}\" {mode} %*\r\n", executable.display()),
+        )
+        .unwrap();
+    }
     unsafe {
         env::set_var("PATH", directory.path());
         env::set_var("PATHEXT", ".CMD;.EXE;.BAT");
     }
 
-    let usage = fetch_codex_account_usage(None, Duration::from_secs(2)).unwrap();
-    assert_eq!(usage.five_hour_window.unwrap().used_percent, 31);
+    let profile =
+        fetch_codex_profile(None, Some(directory.path()), Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        profile.identity.unwrap().account_id.as_deref(),
+        Some("fixture-account")
+    );
+    assert_eq!(
+        profile
+            .usage
+            .unwrap()
+            .five_hour_window
+            .unwrap()
+            .used_percent,
+        31
+    );
+
+    let agy = token_meter_core::antigravity_account::fetch(
+        None,
+        directory.path(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(agy.windows[0].used_percent, 27);
+    let claude = token_meter_core::claude_account::fetch(
+        None,
+        directory.path(),
+        directory.path(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(claude.logged_in);
 
     let ready = directory.path().join("hold.ready");
     unsafe {
@@ -109,6 +158,11 @@ fn fixture() {
         std::mem::forget(child);
         return;
     }
+    line.clear();
+    input.read_line(&mut line).unwrap();
+    assert!(line.contains("account/read") && line.contains("\"refreshToken\":false"));
+    assert!(std::env::var_os("CODEX_HOME").is_some());
+    println!(r#"{{"id":3,"result":{{"account":{{"chatgptAccountId":"fixture-account"}}}}}}"#);
     println!(
         "{{\"id\":2,\"result\":{{\"rateLimits\":{{\"primary\":{{\"usedPercent\":31,\"windowDurationMins\":300,\"resetsAt\":1783666131}},\"secondary\":null}},\"rateLimitResetCredits\":null}}}}"
     );

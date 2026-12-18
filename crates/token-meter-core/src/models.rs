@@ -12,6 +12,7 @@ pub enum TokenSource {
     All,
     Codex,
     Claude,
+    Antigravity,
 }
 
 impl TokenSource {
@@ -20,6 +21,7 @@ impl TokenSource {
             Self::All => "All",
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -101,12 +103,12 @@ impl TokenUsage {
     }
 
     pub fn display_components(self, source: TokenSource) -> Vec<TokenComponent> {
-        let plain_input = if source == TokenSource::Claude {
+        let plain_input = if matches!(source, TokenSource::Claude | TokenSource::Antigravity) {
             self.input
         } else {
             self.input.saturating_sub(self.cached_input).max(0)
         };
-        let cache = if source == TokenSource::Claude {
+        let cache = if matches!(source, TokenSource::Claude | TokenSource::Antigravity) {
             self.cache_creation.saturating_add(self.cache_read)
         } else {
             self.cached_input
@@ -199,6 +201,8 @@ pub struct TokenEvent {
     pub model: String,
     pub usage: TokenUsage,
     pub raw_file_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 impl TokenEvent {
@@ -228,7 +232,13 @@ impl TokenEvent {
             model: fallback(model.into(), "Unknown"),
             usage,
             raw_file_path: raw_file_path.into(),
+            account_id: None,
         }
+    }
+
+    pub fn with_account(mut self, account_id: Option<String>) -> Self {
+        self.account_id = account_id;
+        self
     }
 
     pub fn with_device(mut self, device: &TokenDeviceMetadata) -> Self {
@@ -257,6 +267,7 @@ impl<'de> Deserialize<'de> for TokenEvent {
             model: Option<String>,
             usage: TokenUsage,
             raw_file_path: String,
+            account_id: Option<String>,
         }
 
         let event = StoredEvent::deserialize(deserializer)?;
@@ -271,7 +282,8 @@ impl<'de> Deserialize<'de> for TokenEvent {
             event.model.unwrap_or_default(),
             event.usage,
             event.raw_file_path,
-        ))
+        )
+        .with_account(event.account_id))
     }
 }
 
@@ -305,6 +317,7 @@ pub struct ScanResult {
     pub sync_devices: Vec<TokenDeviceMetadata>,
     pub codex_file_count: usize,
     pub claude_file_count: usize,
+    pub antigravity_file_count: usize,
     pub parse_error_count: usize,
     pub source_statuses: Vec<ScanSourceStatus>,
     pub sync_status: SyncFolderStatus,
@@ -319,6 +332,7 @@ impl Default for ScanResult {
             sync_devices: Vec::new(),
             codex_file_count: 0,
             claude_file_count: 0,
+            antigravity_file_count: 0,
             parse_error_count: 0,
             source_statuses: Vec::new(),
             sync_status: SyncFolderStatus::default(),

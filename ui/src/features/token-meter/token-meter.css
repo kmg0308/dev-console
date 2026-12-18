@@ -42,8 +42,8 @@
 .tm-product-icon { display: grid; width: 32px; height: 32px; place-items: center; border: 1px solid var(--tm-subtle); border-radius: 8px; color: var(--tm-accent); background: var(--tm-control); }
 .tm-product-icon svg { width: 15px; height: 15px; }
 .tm-header-actions { gap: 8px; }
-.tm-source-tabs { max-width: 420px; height: 34px; gap: 4px; margin: 10px auto 0; padding: 3px; border: 1px solid var(--tm-subtle); border-radius: 10px; background: var(--tm-control); }
-.tm-source-tabs button { min-width: 90px; height: 28px; flex: 1; padding: 0 12px; border: 0; border-radius: 8px; color: var(--tm-secondary); background: transparent; cursor: pointer; }
+.tm-source-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); box-sizing: border-box; width: 100%; max-width: 480px; height: 34px; gap: 4px; margin: 10px auto 0; padding: 3px; border: 1px solid var(--tm-subtle); border-radius: 10px; background: var(--tm-control); }
+.tm-source-tabs button { min-width: 0; height: 26px; padding: 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; border: 0; border-radius: 8px; color: var(--tm-secondary); background: transparent; cursor: pointer; }
 .tm-source-tabs button.selected { color: var(--tm-text); background: var(--tm-selected); box-shadow: inset 0 0 0 1px rgba(107, 199, 245, .24); }
 
 .tm-button, .tm-icon-button { display: inline-flex; min-height: 34px; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--tm-subtle); border-radius: 10px; color: var(--tm-text); background: var(--tm-control); cursor: pointer; }
@@ -70,6 +70,22 @@
 .tm-limits > header { display: flex; align-items: center; gap: 8px; }
 .tm-limits > header > svg { color: var(--tm-accent); }
 .tm-limits > header > span { display: flex; align-items: center; gap: 5px; margin-left: auto; color: var(--tm-tertiary); font-size: 11px; }
+.tm-account-controls, .tm-account-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.tm-account-controls { margin-top: 12px; }
+.tm-account-tabs button { min-height: 32px; padding: 0 8px; border: 1px solid transparent; border-radius: 8px; color: var(--tm-secondary); background: transparent; cursor: pointer; }
+.tm-account-tabs button.selected { border-color: var(--tm-border); color: var(--tm-text); background: var(--tm-selected); }
+.tm-account-select { min-width: 0; margin-left: auto; }
+.tm-account-select select { max-width: 100%; }
+.tm-account-meta { margin: 10px 0 0; color: var(--tm-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.tm-account-manager { display: grid; gap: 10px; margin-top: 12px; padding: 12px 0; border-block: 1px solid var(--tm-subtle); }
+.tm-account-form { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.tm-account-form label { display: grid; gap: 5px; color: var(--tm-secondary); font-size: 12px; }
+.tm-account-form small { flex-basis: 100%; color: var(--tm-secondary); overflow-wrap: anywhere; }
+.tm-account-manager .tm-actions { flex-wrap: wrap; }
+.tm-limits .tm-limit-grid > div { overflow-wrap: anywhere; }
+.tm-limits:has(.tm-account-meta) .tm-limit-grid { margin-top: 16px; }
+.tm-limits .tm-antigravity-limits { grid-auto-flow: row; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 12px; }
+.tm-limits .tm-antigravity-limits > div { padding: 0; border: 0; }
 .tm-limit-grid { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin-top: 12px; }
 .tm-limit-grid > div { display: grid; min-width: 0; gap: 7px; padding: 0 18px; border-right: 1px solid var(--tm-subtle); }
 .tm-limit-grid > div:first-child { padding-left: 0; }
@@ -183,6 +199,9 @@
 .tm-chart-legend i, .tm-breakdown-legend i { flex: none; width: 12px; height: 8px; border-radius: 2px; }
 
 .tm-all { background: #949ead; }
+.tm-dot.tm-codex { background: var(--tm-accent); }
+.tm-dot.tm-claude { background: #e99672; }
+.tm-dot.tm-antigravity { background: var(--tm-violet); }
 .tm-input { background: #63b8ff; }
 .tm-cache { background: #4ddbb8; }
 .tm-output { background: #ffc24d; }

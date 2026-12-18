@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime, State};
 use token_meter_core::{
     account::WeeklyUsageSample,
-    account_service::fetch_codex_account_usage,
+    account_service::fetch_codex_profile,
     cache::{OriginKind, TokenEventCache},
     cleanup::{CodexSessionCleanupPlan, CodexSessionEvidence, plan_codex_session_cleanup},
     cleanup_archive::{cleanup_source_snapshot, create_cleanup_archive, remove_cleanup_sources},
@@ -23,15 +23,16 @@ use token_meter_core::{
         DashboardAccount, DashboardAccountState, DashboardRequest, DashboardSettings,
         DashboardSnapshotDto, compose_dashboard,
     },
-    models::{ScanResult, SyncFolderStatus, TokenDeviceMetadata},
-    scanner::{ScannerRoots, TokenLogScanner},
-    settings::TokenMeterSettings,
+    models::{ScanResult, SyncFolderStatus, TokenDeviceMetadata, TokenSource},
+    scanner::{AccountLogRoot, ScannerRoots, TokenLogScanner},
+    settings::{AccountProvider, TokenMeterSettings},
     sync_store::{TokenSyncStore, merge_local_and_sync},
     usage_index,
 };
 use uuid::Uuid;
 
 pub(crate) mod background;
+pub(crate) mod providers;
 
 pub struct TokenMeterState {
     operation: Mutex<()>,
@@ -43,6 +44,8 @@ pub struct TokenMeterState {
     home_dir: PathBuf,
     legacy_preferences: Option<PathBuf>,
     codex_home_env: Option<PathBuf>,
+    claude_home_env: Option<PathBuf>,
+    account_logins: providers::AccountLogins,
     account_executable: Option<OsString>,
     local_device_name: String,
 }
@@ -57,6 +60,7 @@ struct DashboardData {
 struct PendingCleanup {
     id: Uuid,
     plan: CodexSessionCleanupPlan,
+    codex_home: PathBuf,
 }
 
 const DASHBOARD_REFRESH_CANCELLED: &str = "TokenMeter refresh was cancelled.";
@@ -68,6 +72,9 @@ pub struct SourcePaths {
     claude_projects_path: Option<String>,
     hermes_database_path: Option<String>,
     codex_executable_path: Option<String>,
+    antigravity_brain_path: Option<String>,
+    antigravity_executable_path: Option<String>,
+    claude_executable_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,6 +97,7 @@ pub struct AccountSnapshot {
 pub struct CleanupPreviewResult {
     plan_id: Uuid,
     candidate_count: usize,
+    codex_home: String,
     total_bytes: String,
 }
 
@@ -213,6 +221,7 @@ pub fn token_meter_set_sync_folder(
         state.with_settings(|settings| {
             let path = checked_sync_folder_path(path)?;
             if let Some(path) = path.as_deref() {
+                state.check_sync_account_paths(settings, Path::new(path))?;
                 state.prepare_icloud_sync_folder_if_default(Path::new(path))?;
             }
             settings.sync_folder_path = path;
@@ -242,6 +251,15 @@ pub fn token_meter_set_source_paths(
             settings.hermes_database_path =
                 checked_path(paths.hermes_database_path, PathKind::File)?;
             settings.codex_executable_path = checked_executable_path(paths.codex_executable_path)?;
+            settings.antigravity_brain_path =
+                checked_path(paths.antigravity_brain_path, PathKind::Directory)?;
+            settings.antigravity_executable_path =
+                checked_executable_path(paths.antigravity_executable_path)?;
+            settings.claude_executable_path =
+                checked_executable_path(paths.claude_executable_path)?;
+            if let Some(folder) = settings.sync_folder_path.as_deref() {
+                state.check_sync_account_paths(settings, Path::new(folder))?;
+            }
             settings
                 .save(&state.settings_path())
                 .map_err(string_error)?;
@@ -310,6 +328,10 @@ impl TokenMeterState {
             codex_home_env: std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute() && !is_isolated),
+            claude_home_env: std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && !is_isolated),
+            account_logins: Default::default(),
             account_executable: None,
             home_dir,
             local_device_name: local_device_name(),
@@ -418,7 +440,7 @@ impl TokenMeterState {
 
     fn collect_usage_if_due(&self) -> Result<(), String> {
         let last_scan = usage_index::last_scan(&self.cache_path()).map_err(string_error)?;
-        if last_scan.is_none_or(|time| Utc::now() - time >= ChronoDuration::minutes(5)) {
+        if last_scan.is_none_or(|time| Utc::now() - time >= ChronoDuration::seconds(55)) {
             self.collect_usage()?;
         }
         Ok(())
@@ -472,7 +494,13 @@ impl TokenMeterState {
         }
         let base = previous
             .as_ref()
-            .filter(|status| status.sync_status.exists == sync_exists)
+            .filter(|status| {
+                status.sync_status.exists == sync_exists
+                    && status
+                        .source_statuses
+                        .iter()
+                        .any(|source| source.source == TokenSource::Antigravity)
+            })
             .filter(|_| !rebuild_cache)
             .map(|status| {
                 usage_index::start_of_day(
@@ -494,6 +522,9 @@ impl TokenMeterState {
             synchronize_sync,
             &is_cancelled,
         )?;
+        if synchronize_sync {
+            self.sync_limits(settings, &cache);
+        }
         let changed_days = usage_index::dirty_days(&cache).map_err(string_error)?;
         if let Some(scan_start) = scan_start {
             // An older append or deletion can invalidate a partition outside the recent scan window.
@@ -627,7 +658,10 @@ impl TokenMeterState {
             return Ok(());
         }
         if let Some(generation) = self.begin_account_refresh()? {
-            let account = fetch_account(self.account_executable(&settings));
+            let account = fetch_account(
+                self.account_executable(&settings),
+                self.codex_home(&settings).as_deref(),
+            );
             if matches!(account, DashboardAccountState::Available(_)) {
                 let _ = fs::remove_file(&retry_path);
             } else {
@@ -831,9 +865,32 @@ impl TokenMeterState {
                 codex_archive: Some(codex_home.join("archived_sessions")),
                 claude_projects: Some(root.join("claude/projects")),
                 hermes_database: Some(root.join("hermes/state.db")),
+                ..ScannerRoots::default()
             };
         }
         let codex_home = self.codex_home(settings);
+        let roots = |provider: AccountProvider| {
+            settings
+                .profiles(provider)
+                .filter_map(|profile| {
+                    if profile.id == "default" && provider != AccountProvider::Antigravity {
+                        return None;
+                    }
+                    if profile.id != "default" && profile.data_dir.is_none() {
+                        return None;
+                    }
+                    let path = self.profile_dir(settings, &profile)?;
+                    Some(AccountLogRoot {
+                        account_id: profile.id,
+                        path: if provider == AccountProvider::Claude {
+                            path.join("projects")
+                        } else {
+                            path
+                        },
+                    })
+                })
+                .collect()
+        };
         ScannerRoots {
             codex_sessions: codex_home.as_ref().map(|path| path.join("sessions")),
             codex_archive: codex_home
@@ -843,12 +900,20 @@ impl TokenMeterState {
                 .claude_projects_path
                 .as_ref()
                 .map(PathBuf::from)
+                .or_else(|| {
+                    self.claude_home_env
+                        .as_ref()
+                        .map(|path| path.join("projects"))
+                })
                 .or_else(|| self.default_source_path(".claude/projects")),
             hermes_database: settings
                 .hermes_database_path
                 .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| self.default_source_path(".hermes/state.db")),
+            codex_homes: roots(AccountProvider::Codex),
+            claude_profile_projects: roots(AccountProvider::Claude),
+            antigravity_brains: roots(AccountProvider::Antigravity),
         }
     }
 
@@ -864,17 +929,36 @@ impl TokenMeterState {
             .or_else(|| self.default_source_path(".codex"))
     }
 
+    fn check_sync_account_paths(
+        &self,
+        settings: &TokenMeterSettings,
+        folder: &Path,
+    ) -> Result<(), String> {
+        let account_dirs = [AccountProvider::Codex, AccountProvider::Claude]
+            .into_iter()
+            .flat_map(|provider| settings.profiles(provider))
+            .filter_map(|profile| self.profile_dir(settings, &profile));
+        if std::iter::once(self.data_dir.clone())
+            .chain(account_dirs)
+            .any(|path| providers::profile_overlaps_sync(&path, folder))
+        {
+            return Err("Choose a sync folder separate from TokenMeter data and account configuration folders.".into());
+        }
+        Ok(())
+    }
+
     fn default_source_path(&self, relative: &str) -> Option<PathBuf> {
         Some(self.home_dir.join(relative))
     }
 
     fn cleanup_preview(&self, retention_days: u32) -> Result<CleanupPreviewResult, String> {
         let settings = self.load_settings()?;
-        let (_codex_home, evidence, sync_keys) = self.cleanup_proofs(&settings)?;
+        let (codex_home, evidence, sync_keys) = self.cleanup_proofs(&settings)?;
         let plan = plan_codex_session_cleanup(&evidence, &sync_keys, retention_days, Utc::now());
         let result = CleanupPreviewResult {
             plan_id: Uuid::new_v4(),
             candidate_count: plan.eligible_file_count(),
+            codex_home: codex_home.to_string_lossy().into_owned(),
             total_bytes: plan.eligible_byte_count().to_string(),
         };
         let mut pending = self
@@ -884,6 +968,7 @@ impl TokenMeterState {
         *pending = Some(PendingCleanup {
             id: result.plan_id,
             plan,
+            codex_home,
         });
         Ok(result)
     }
@@ -900,6 +985,9 @@ impl TokenMeterState {
         drop(plans);
         let settings = self.load_settings()?;
         let (codex_home, evidence, sync_keys) = self.cleanup_proofs(&settings)?;
+        if !crate::platform_paths_equal(&pending.codex_home, &codex_home) {
+            return Err("The selected Codex folder changed. Preview cleanup again.".into());
+        }
         let request = pending
             .plan
             .archive_request(&evidence, &sync_keys)
@@ -933,7 +1021,15 @@ impl TokenMeterState {
         if !Path::new(sync_folder).is_dir() {
             return Err("The configured sync folder is unavailable.".to_owned());
         }
-        let codex_home = self.codex_home(settings).ok_or_else(|| {
+        let selected = settings
+            .active_accounts
+            .get(&AccountProvider::Codex)
+            .map_or("default", String::as_str);
+        let profile = settings
+            .profiles(AccountProvider::Codex)
+            .find(|profile| profile.id == selected)
+            .ok_or("Select a local Codex profile before cleaning sessions.")?;
+        let codex_home = self.profile_dir(settings, &profile).ok_or_else(|| {
             "Configure an absolute Codex home before cleaning sessions.".to_owned()
         })?;
         let codex_home = fs::canonicalize(codex_home)
@@ -982,6 +1078,9 @@ impl TokenMeterState {
             claude_projects_path: settings.claude_projects_path.clone(),
             hermes_database_path: settings.hermes_database_path.clone(),
             codex_executable_path: settings.codex_executable_path.clone(),
+            antigravity_brain_path: settings.antigravity_brain_path.clone(),
+            antigravity_executable_path: settings.antigravity_executable_path.clone(),
+            claude_executable_path: settings.claude_executable_path.clone(),
         }
     }
 
@@ -1076,8 +1175,9 @@ fn update_account_if_current(
     true
 }
 
-fn fetch_account(executable: Option<&OsStr>) -> DashboardAccountState {
-    fetch_codex_account_usage(executable, Duration::from_secs(15))
+fn fetch_account(executable: Option<&OsStr>, home: Option<&Path>) -> DashboardAccountState {
+    fetch_codex_profile(executable, home, Duration::from_secs(15))
+        .and_then(|result| result.usage)
         .map(DashboardAccountState::Available)
         .unwrap_or_else(|_| {
             DashboardAccountState::Unavailable(
@@ -1141,8 +1241,12 @@ fn invalid_sync_folder_status(path: &str) -> Option<SyncFolderStatus> {
 fn invalid_sync_folder_error(path: &Path) -> Option<String> {
     path.file_name()
         .and_then(OsStr::to_str)
-        .is_some_and(|name| name.eq_ignore_ascii_case("devices"))
-        .then(|| "Choose the TokenMeter sync root, not its internal devices folder.".to_owned())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("devices") || name.eq_ignore_ascii_case("limits")
+        })
+        .then(|| {
+            "Choose the TokenMeter sync root containing the devices and limits folders.".to_owned()
+        })
 }
 
 fn checked_executable_path(value: Option<String>) -> Result<Option<String>, String> {
@@ -1425,6 +1529,8 @@ mod tests {
             home_dir: root.join("home"),
             legacy_preferences: None,
             codex_home_env: None,
+            claude_home_env: None,
+            account_logins: Default::default(),
             account_executable: Some(root.join("missing-codex").into_os_string()),
             local_device_name: "Test device".into(),
         }

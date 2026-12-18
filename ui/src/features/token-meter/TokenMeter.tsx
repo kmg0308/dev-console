@@ -14,7 +14,6 @@ import {
   Clock,
   DownloadSimple,
   Folder,
-  Gauge,
   NumberCircleZero,
   MinusCircle,
   Monitor,
@@ -26,11 +25,11 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { pickDirectory } from "../../folder-dialog";
-import { WeeklyHistory } from "./WeeklyHistory";
-import { remainingLimitPercent, type WeeklyHistorySample } from "./limitHistory";
+import { ProviderLimitsPanel, type Provider } from "./ProviderLimitsPanel";
+import type { WeeklyHistorySample } from "./limitHistory";
 import "./token-meter.css";
 
-type TokenSource = "all" | "codex" | "claude";
+type TokenSource = "all" | Provider;
 type Timestamp = string | number;
 type TokenCount = string;
 
@@ -133,6 +132,9 @@ export type DashboardSnapshot = {
     claudeProjectsPath?: string;
     hermesDatabasePath?: string;
     codexExecutablePath?: string;
+    antigravityBrainPath?: string;
+    antigravityExecutablePath?: string;
+    claudeExecutablePath?: string;
   };
 };
 
@@ -147,17 +149,27 @@ export type TokenMeterUpdate = {
 };
 
 type DashboardRequest = DashboardSelection;
-type AccountSnapshot = Pick<DashboardSnapshot, "codexAccount" | "weeklyHistory" | "historyError">;
 type ActionState = { kind: "idle" | "working" | "success" | "error"; scope?: "sources" | "sync"; message?: string };
-type CleanupPlan = { planId: string; candidateCount: number; totalBytes: string };
+type CleanupPlan = { planId: string; candidateCount: number; totalBytes: string; codexHome: string };
 type DeviceSeries = { id: string; name: string; color: string; order: number };
 type ChartSegment = { label: string; value: bigint; className: string };
-type SourcePaths = { codexHome: string; claudeProjectsPath: string; hermesDatabasePath: string; codexExecutablePath: string };
+const sourceFields = {
+  codexHome: "Codex home",
+  claudeProjectsPath: "Claude projects",
+  antigravityBrainPath: "Antigravity brain",
+  hermesDatabasePath: "Hermes database",
+  codexExecutablePath: "Codex executable",
+  antigravityExecutablePath: "Antigravity CLI (agy)",
+  claudeExecutablePath: "Claude CLI (claude)",
+};
+type SourcePaths = Record<keyof typeof sourceFields, string>;
+const sourceKeys = Object.keys(sourceFields) as (keyof SourcePaths)[];
 
 const SOURCES: Array<{ value: TokenSource; label: string }> = [
   { value: "all", label: "All" },
   { value: "codex", label: "Codex" },
   { value: "claude", label: "Claude Code" },
+  { value: "antigravity", label: "Antigravity" },
 ];
 
 const DEVICE_COLORS = [
@@ -183,7 +195,6 @@ const exactTokens = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 
 const integer = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const shortTime = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-const timeOnly = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
 
 function asDate(value: Timestamp) {
   return new Date(typeof value === "number" ? (value + 978_307_200) * 1_000 : value);
@@ -193,12 +204,6 @@ function formatDate(value?: Timestamp, short = false) {
   if (value === undefined) return "—";
   const date = asDate(value);
   return Number.isNaN(date.valueOf()) ? "Unknown time" : (short ? shortTime : dateTime).format(date);
-}
-
-function formatTime(value?: Timestamp) {
-  if (value === undefined) return "—";
-  const date = asDate(value);
-  return Number.isNaN(date.valueOf()) ? "Unknown time" : timeOnly.format(date);
 }
 
 function formatTokens(value: TokenCount | bigint | number, exact: boolean) {
@@ -297,26 +302,6 @@ function autoBucketLabel(range: string) {
   return "Monthly";
 }
 
-function countdown(value: Timestamp, now: number) {
-  const seconds = Math.max(0, Math.floor((asDate(value).getTime() - now) / 1_000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3_600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  if (seconds < 86_400) return `${Math.floor(seconds / 3_600)}h ${Math.floor(seconds % 3_600 / 60)}m`;
-  return `${Math.floor(seconds / 86_400)}d ${Math.floor(seconds % 86_400 / 3_600)}h`;
-}
-
-function resetText(value: Timestamp) {
-  const date = asDate(value);
-  const today = new Date();
-  const day = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-  const currentDay = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
-  const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  if (day === currentDay) return `Resets today at ${formatTime(value)}`;
-  if (day === tomorrow.getTime()) return `Resets tomorrow at ${formatTime(value)}`;
-  return `Resets ${formatDate(value, true)}`;
-}
-
 function moveChartFocus(event: KeyboardEvent<HTMLButtonElement>, index: number) {
   const bars = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(".tm-chart-bar");
   if (!bars) return;
@@ -343,13 +328,10 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const [waitingForDatabase, setWaitingForDatabase] = useState(false);
   const [loadError, setLoadError] = useState<string>();
   const [collectionError, setCollectionError] = useState<string>();
-  const [accountError, setAccountError] = useState<string>();
   const [reload, setReload] = useState(0);
   const [collecting, setCollecting] = useState(false);
   const collectionInFlight = useRef(false);
   const collectionPending = useRef(false);
-  const [account, setAccount] = useState<AccountSnapshot>();
-  const accountRequest = useRef<Promise<AccountSnapshot> | undefined>(undefined);
   const [backgroundEnabled, setBackgroundEnabled] = useState<boolean>();
   const [backgroundUpdating, setBackgroundUpdating] = useState(false);
   const [exact, setExact] = useState(false);
@@ -360,10 +342,9 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const [cleanupPlan, setCleanupPlan] = useState<CleanupPlan>();
   const [syncPath, setSyncPath] = useState("");
   const syncPathDirty = useRef(false);
-  const [sourcePaths, setSourcePaths] = useState<SourcePaths>({ codexHome: "", claudeProjectsPath: "", hermesDatabasePath: "", codexExecutablePath: "" });
+  const [sourcePaths, setSourcePaths] = useState<SourcePaths>(() => Object.fromEntries(sourceKeys.map((key) => [key, ""])) as SourcePaths);
   const sourcePathsDirty = useRef(false);
   const [action, setAction] = useState<ActionState>({ kind: "idle" });
-  const [now, setNow] = useState(Date.now());
   const refreshDashboard = useCallback(async function collect() {
     if (collectionInFlight.current) {
       collectionPending.current = true;
@@ -424,12 +405,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         }
         if (!syncPathDirty.current) setSyncPath(value.settings.syncFolderPath ?? "");
         if (!sourcePathsDirty.current) {
-          setSourcePaths({
-            codexHome: value.settings.codexHome ?? "",
-            claudeProjectsPath: value.settings.claudeProjectsPath ?? "",
-            hermesDatabasePath: value.settings.hermesDatabasePath ?? "",
-            codexExecutablePath: value.settings.codexExecutablePath ?? "",
-          });
+          setSourcePaths(Object.fromEntries(sourceKeys.map((key) => [key, value.settings[key] ?? ""])) as SourcePaths);
         }
       } catch (reason) {
         if (stale) return;
@@ -454,38 +430,6 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
     }, 60_000);
     return () => window.clearInterval(refreshTimer);
   }, [hasSnapshot, refreshDashboard]);
-
-  useEffect(() => {
-    let stale = false;
-    let inFlight = false;
-    async function refreshAccount() {
-      if (stale || inFlight || document.visibilityState !== "visible") return;
-      setNow(Date.now());
-      inFlight = true;
-      try {
-        accountRequest.current ??= invoke<AccountSnapshot>("token_meter_refresh_account")
-          .finally(() => { accountRequest.current = undefined; });
-        const result = await accountRequest.current;
-        if (!stale) {
-          setAccount(result);
-          setAccountError(undefined);
-        }
-      } catch (reason) {
-        if (!stale) setAccountError(errorMessage(reason));
-      } finally {
-        inFlight = false;
-      }
-    }
-    void refreshAccount();
-    const timer = window.setInterval(() => void refreshAccount(), 60_000);
-    const onVisibility = () => { void refreshAccount(); };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      stale = true;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, []);
 
   useEffect(() => {
     let stale = false;
@@ -516,14 +460,14 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
     try {
       const plan = await invoke<CleanupPlan>("token_meter_cleanup_preview", { olderThanDays: cleanupDays });
       setCleanupPlan(plan);
-      setAction({ kind: "success", scope: "sources", message: `${integer.format(plan.candidateCount)} sessions can be archived (${formatTokens(plan.totalBytes, false)} bytes).` });
+      setAction({ kind: "success", scope: "sources", message: `${integer.format(plan.candidateCount)} sessions can be archived (${formatTokens(plan.totalBytes, false)} bytes) under ${plan.codexHome}.` });
     } catch (reason) {
       setAction({ kind: "error", scope: "sources", message: errorMessage(reason) });
     }
   }
 
   async function applyCleanup() {
-    if (!cleanupPlan || !window.confirm(`Archive ${cleanupPlan.candidateCount} old Codex sessions?`)) return;
+    if (!cleanupPlan || !window.confirm(`Archive ${cleanupPlan.candidateCount} old Codex sessions under ${cleanupPlan.codexHome}?`)) return;
     setAction({ kind: "working", scope: "sources", message: "Archiving old sessions…" });
     try {
       const result = await invoke<{ archivedCount: number }>("token_meter_cleanup_apply", { planId: cleanupPlan.planId });
@@ -551,12 +495,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
     setAction({ kind: "working", scope: "sources", message: "Updating data source paths…" });
     try {
       await invoke<DashboardSnapshot["settings"]>("token_meter_set_source_paths", {
-        paths: {
-          codexHome: sourcePaths.codexHome || null,
-          claudeProjectsPath: sourcePaths.claudeProjectsPath || null,
-          hermesDatabasePath: sourcePaths.hermesDatabasePath || null,
-          codexExecutablePath: sourcePaths.codexExecutablePath || null,
-        },
+        paths: Object.fromEntries(sourceKeys.map((key) => [key, sourcePaths[key] || null])),
       });
       sourcePathsDirty.current = false;
       setAction({ kind: "success", scope: "sources", message: "Data source paths updated." });
@@ -665,8 +604,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         {sourceOpen && <div className="tm-source-tabs" id="tm-source-selector" role="group" aria-label="Token source">{SOURCES.map((option) => <button className={source === option.value ? "selected" : ""} type="button" aria-pressed={source === option.value} onClick={() => { setSource(option.value); setSourceOpen(false); }} key={option.value}>{option.label}</button>)}</div>}
       </header>
 
-      <CodexLimits account={account?.codexAccount} now={now} />
-      <details className="tm-details tm-limit-history"><summary><CollapsibleLabel>7 day limit history</CollapsibleLabel></summary><WeeklyHistory samples={account?.weeklyHistory ?? []} error={account?.historyError ?? accountError} now={now} /></details>
+      <ProviderLimitsPanel source={source} revision={reload} onSourcesChanged={refreshDashboard} formatTokens={(value) => formatTokens(value, exact)} formatDate={formatDate} />
 
       {update?.availableVersion && <section className="tm-card tm-update-banner" aria-label="Update available"><DownloadSimple size={18} weight="fill" /><p>{update.status || `Version ${update.availableVersion} is available`}</p><button className="tm-button tm-primary" type="button" disabled={update.busy} onClick={update.onInstall}>Update Now</button><button className="tm-button" type="button" disabled={update.busy} onClick={update.onOpen}>Details</button></section>}
 
@@ -730,9 +668,16 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
 
       <section className="tm-section" aria-labelledby="tm-source-title">
         <h3 id="tm-source-title">Data Sources</h3>
-        <div className="tm-card tm-status-list">{snapshot.sourceStatuses.length === 0 ? <p className="tm-empty">Source status is not available.</p> : snapshot.sourceStatuses.map((status) => <SourceStatus status={status} key={`${status.source}-${status.path}`} />)}{snapshot.settings.syncFolderPath && <div className="tm-cleanup"><button className="tm-button" type="button" disabled={action.kind === "working"} onClick={previewCleanup}><SlidersHorizontal weight="bold" />Preview Cleanup</button>{cleanupPlan && cleanupPlan.candidateCount > 0 && <button className="tm-button tm-primary" type="button" disabled={action.kind === "working"} onClick={applyCleanup}><Archive weight="bold" />Archive Old Sessions</button>}</div>}</div>
+        <div className="tm-card tm-status-list">{snapshot.sourceStatuses.length === 0 ? <p className="tm-empty">Source status is not available.</p> : snapshot.sourceStatuses.map((status) => <SourceStatus status={status} key={`${status.label}-${status.path}`} />)}{snapshot.settings.syncFolderPath && <div className="tm-cleanup"><button className="tm-button" type="button" disabled={action.kind === "working"} onClick={previewCleanup}><SlidersHorizontal weight="bold" />Preview Cleanup</button>{cleanupPlan && cleanupPlan.candidateCount > 0 && <button className="tm-button tm-primary" type="button" disabled={action.kind === "working"} onClick={applyCleanup}><Archive weight="bold" />Archive Old Sessions</button>}</div>}</div>
         <details className="tm-details tm-advanced"><summary><CollapsibleLabel>Advanced</CollapsibleLabel></summary><div className="tm-advanced-content">
-          <form className="tm-source-settings" onSubmit={(event) => { event.preventDefault(); void saveSourcePaths(); }}><p>Blank paths use verified platform defaults when available. Set an absolute Codex executable path only to override the platform lookup.</p><label>Codex home<input type="text" value={sourcePaths.codexHome} placeholder="Absolute path to the Codex data folder" spellCheck={false} onChange={(event) => { sourcePathsDirty.current = true; setSourcePaths((paths) => ({ ...paths, codexHome: event.target.value })); }} /></label><label>Claude projects<input type="text" value={sourcePaths.claudeProjectsPath} placeholder="Absolute path to the Claude projects folder" spellCheck={false} onChange={(event) => { sourcePathsDirty.current = true; setSourcePaths((paths) => ({ ...paths, claudeProjectsPath: event.target.value })); }} /></label><label>Hermes database<input type="text" value={sourcePaths.hermesDatabasePath} placeholder="Absolute path to the Hermes state database" spellCheck={false} onChange={(event) => { sourcePathsDirty.current = true; setSourcePaths((paths) => ({ ...paths, hermesDatabasePath: event.target.value })); }} /></label><label>Codex executable<input type="text" value={sourcePaths.codexExecutablePath} placeholder="Absolute path to the Codex executable" spellCheck={false} onChange={(event) => { sourcePathsDirty.current = true; setSourcePaths((paths) => ({ ...paths, codexExecutablePath: event.target.value })); }} /></label><div className="tm-actions"><button className="tm-button tm-primary" type="submit" disabled={action.kind === "working"}>Save Paths</button></div></form>
+          <form className="tm-source-settings" onSubmit={(event) => { event.preventDefault(); void saveSourcePaths(); }}>
+            <p>Leave paths blank to use platform defaults.</p>
+            {sourceKeys.map((key) => <label key={key}>{sourceFields[key]}<input type="text" value={sourcePaths[key]} placeholder="Absolute path" spellCheck={false} onChange={(event) => {
+              sourcePathsDirty.current = true;
+              setSourcePaths((paths) => ({ ...paths, [key]: event.target.value }));
+            }} /></label>)}
+            <div className="tm-actions"><button className="tm-button tm-primary" type="submit" disabled={action.kind === "working"}>Save Paths</button></div>
+          </form>
           <form className="tm-manual-sync" onSubmit={(event) => { event.preventDefault(); void saveSyncFolder(syncPath.trim()); }}><label>Manual sync folder path<input type="text" value={syncPath} placeholder="Enter an absolute folder path" onChange={(event) => { setSyncPath(event.target.value); syncPathDirty.current = true; }} /></label><button className="tm-button" type="submit" disabled={!syncPath.trim() || action.kind === "working"}><Folder weight="bold" />Use Folder</button></form>
           {backgroundEnabled !== undefined && <label><input type="checkbox" checked={backgroundEnabled} disabled={backgroundUpdating} onChange={() => void toggleBackground()} /> Collect usage in the background</label>}
           <div className="tm-advanced-actions"><button className="tm-button" type="button" disabled={action.kind === "working"} onClick={rebuildCache}><Wrench weight="bold" />Rebuild Cache</button></div>
@@ -740,53 +685,13 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         {action.scope === "sources" && <div className={`tm-notice${action.kind === "error" ? " tm-error" : ""}`} role={action.kind === "error" ? "alert" : "status"}>{action.message}</div>}
       </section>
 
-      <footer className="tm-footer"><div>{snapshot.sourceStatuses.map((status) => <span key={status.label}>{status.label} files <b>{integer.format(status.totalFileCount)}</b></span>)}<span>Events <b>{integer.format(snapshot.eventCount)}</b></span>{snapshot.settings.syncFolderPath && <span>Devices <b>{integer.format(snapshot.filterOptions.devices.length)}</b></span>}<span>Errors <b>{integer.format(snapshot.sourceStatuses.reduce((sum, status) => sum + status.parseErrorCount, 0) + snapshot.syncStatus.parseErrorCount)}</b></span></div><span>Scanned {formatDate(snapshot.generatedAt, true)}</span></footer>
+      <footer className="tm-footer"><div>{snapshot.sourceStatuses.map((status) => <span key={`${status.label}-${status.path}`}>{status.label} files <b>{integer.format(status.totalFileCount)}</b></span>)}<span>Events <b>{integer.format(snapshot.eventCount)}</b></span>{snapshot.settings.syncFolderPath && <span>Devices <b>{integer.format(snapshot.filterOptions.devices.length)}</b></span>}<span>Errors <b>{integer.format(snapshot.sourceStatuses.reduce((sum, status) => sum + status.parseErrorCount, 0) + snapshot.syncStatus.parseErrorCount)}</b></span></div><span>Scanned {formatDate(snapshot.generatedAt, true)}</span></footer>
     </section>
   );
 }
 
 function UsageTable({ title, keyLabel, rows, exact, formatKey = (value) => value, wide = false }: { title: string; keyLabel: string; rows: UsageRow[]; exact: boolean; formatKey?: (value: string) => string; wide?: boolean }) {
   return <section className={`tm-card tm-table-card${wide ? " wide" : ""}`} aria-labelledby={`tm-table-${title}`}><h3 id={`tm-table-${title}`}>{title}</h3><div className="tm-table-scroll"><table><thead><tr><th>{keyLabel}</th><th>Total</th><th>Input</th><th>Cache</th><th>Output</th><th>Reasoning</th><th>Count</th></tr></thead><tbody>{rows.map((row) => { const components = usageComponents(row.usage); const value = (label: string) => components.find((item) => item.label === label)?.value ?? 0n; return <tr key={row.key}><td title={row.key}>{formatKey(row.key)}</td><td>{formatTokens(row.usage.total, exact)}</td><td>{formatTokens(value("Input"), exact)}</td><td>{formatTokens(value("Cache"), exact)}</td><td>{formatTokens(value("Output"), exact)}</td><td>{formatTokens(value("Reasoning"), exact)}</td><td>{integer.format(row.eventCount)}</td></tr>; })}{rows.length === 0 && <tr><td colSpan={7}>No data</td></tr>}</tbody></table></div></section>;
-}
-
-function CodexLimits({ account, now }: { account?: CodexAccount | null; now: number }) {
-  const windows: Array<[string, RateLimitWindow | null | undefined]> = [["7 day", account?.weekly]];
-  if (account?.fiveHour) windows.unshift(["5 hour", account.fiveHour]);
-  const status = account?.status === "updating" ? "Updating…" : account?.message ? "Could not refresh" : account?.fetchedAt ? `Updated ${formatTime(account.fetchedAt)}` : account?.status || "Checking account";
-  const unavailable = <div className="tm-unavailable"><strong>—</strong><small>Not provided by Codex</small></div>;
-  return (
-    <section className="tm-limits-section" aria-labelledby="tm-limits-title">
-      <div className="tm-card tm-limits">
-        <header>
-          <Gauge size={16} weight="bold" />
-          <h3 id="tm-limits-title">Codex limits</h3>
-          <span className={account?.message ? "tm-warning" : ""}>{account?.message && <Warning weight="fill" />}{status}</span>
-        </header>
-        <div className="tm-limit-grid">
-          {windows.map(([label, window]) => {
-            if (!window) return <div key={label}><p className="tm-label">{label}</p>{unavailable}</div>;
-            const remaining = remainingLimitPercent(window.usedPercent, window.remainingPercent);
-            return (
-              <div key={label}>
-                <p className="tm-label">{label}</p>
-                <div className="tm-limit-value"><strong>{remaining}% left</strong></div>
-                <progress className={remaining <= 10 ? "warning" : remaining <= 30 ? "violet" : ""} aria-label={`${label} limit remaining`} max="100" value={remaining} />
-                <small>{resetText(window.resetsAt)}<br />Resets in {countdown(window.resetsAt, now)}</small>
-              </div>
-            );
-          })}
-          <div>
-            <p className="tm-label">Reset credits</p>
-            {account?.resetCredits ? <>
-              <strong>{integer.format(account.resetCredits.availableCount)} available</strong>
-              <small>{account.resetCredits.availableCount === 0 ? "No reset credits available" : account.resetCredits.expirations.length ? account.resetCredits.expirations.slice(0, account.resetCredits.availableCount).map((value, index) => <span key={`${String(value)}-${index}`}>Credit {index + 1} expires {formatDate(value, true)}</span>) : "Expiration details unavailable"}</small>
-            </> : unavailable}
-          </div>
-        </div>
-        {account?.message && <p className="tm-account-error" role="status">{account.message}</p>}
-      </div>
-    </section>
-  );
 }
 
 function SourceStatus({ status }: { status: DataSourceStatus }) {

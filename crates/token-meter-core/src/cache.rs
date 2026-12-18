@@ -15,7 +15,9 @@ use thiserror::Error;
 use crate::{
     CACHE_PARSER_VERSION,
     account::{CodexAccountUsage, WeeklyUsageSample},
+    limit_sync::{LimitHistory, LimitSample, LocalAccountStatus},
     models::{TokenDeviceMetadata, TokenEvent, TokenSource, TokenUsage},
+    settings::AccountProvider,
     sync::{SyncLedgerRecord, privacy_hash},
 };
 
@@ -76,6 +78,27 @@ const REQUIRED_TABLES: &[(&str, &[ExpectedColumn])] = &[
             ExpectedColumn::required("resets_at", "TEXT"),
         ],
     ),
+    (
+        "provider_account_status",
+        &[
+            ExpectedColumn::required_pk("provider", "TEXT", 1),
+            ExpectedColumn::required_pk("account_id", "TEXT", 2),
+            ExpectedColumn::required("fetched_at", "TEXT"),
+            ExpectedColumn::required("payload", "BLOB"),
+        ],
+    ),
+    (
+        "provider_limit_history",
+        &[
+            ExpectedColumn::required_pk("provider", "TEXT", 1),
+            ExpectedColumn::required_pk("account_id", "TEXT", 2),
+            ExpectedColumn::required_pk("series_key", "TEXT", 3),
+            ExpectedColumn::required_pk("minute", "INTEGER", 4),
+            ExpectedColumn::required("fetched_at", "TEXT"),
+            ExpectedColumn::required("used_percent", "INTEGER"),
+            ExpectedColumn::required("resets_at", "TEXT"),
+        ],
+    ),
 ];
 
 const WEEKLY_HISTORY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS weekly_usage_history (
@@ -85,6 +108,19 @@ const WEEKLY_HISTORY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS weekly_usage_his
     resets_at TEXT NOT NULL
 );";
 
+const PROVIDER_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS provider_account_status (
+        provider TEXT NOT NULL, account_id TEXT NOT NULL, fetched_at TEXT NOT NULL,
+        payload BLOB NOT NULL, PRIMARY KEY (provider, account_id)
+    );
+    CREATE TABLE IF NOT EXISTS provider_limit_history (
+        provider TEXT NOT NULL, account_id TEXT NOT NULL, series_key TEXT NOT NULL,
+        minute INTEGER NOT NULL, fetched_at TEXT NOT NULL,
+        used_percent INTEGER NOT NULL CHECK(used_percent BETWEEN 0 AND 100),
+        resets_at TEXT NOT NULL, PRIMARY KEY (provider, account_id, series_key, minute)
+    );
+    CREATE INDEX IF NOT EXISTS idx_provider_limit_minute ON provider_limit_history(minute);";
+
 const REQUIRED_INDEXES: &[&str] = &[
     "idx_origin_files_rebuild",
     "idx_event_records_origin",
@@ -92,6 +128,7 @@ const REQUIRED_INDEXES: &[&str] = &[
     "idx_event_records_timestamp",
     "idx_event_records_source_status",
     "idx_event_records_identity",
+    "idx_provider_limit_minute",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -194,36 +231,37 @@ pub struct TokenEventCache {
 
 impl TokenEventCache {
     pub fn open_or_create(path: &Path) -> Result<Self, CacheError> {
-        if path.exists() {
-            Self::validate_file_without_writing(path)?;
-            let mut connection = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-            )?;
-            connection.busy_timeout(std::time::Duration::from_secs(5))?;
-            connection.pragma_update(None, "recursive_triggers", true)?;
-            if schema_state(&connection)? != SchemaState::Current
-                || !has_all_required_indexes(&connection)?
+        if !path.try_exists()? {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs::create_dir_all(parent)?;
+            let temp = tempfile::NamedTempFile::new_in(parent)?;
             {
-                migrate_known_schema(&mut connection)?;
+                let mut connection = Connection::open(temp.path())?;
+                create_schema(&mut connection)?;
             }
-            validate_schema(&connection)?;
-            Ok(Self { connection })
-        } else {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+            if let Err(error) = temp.persist_noclobber(path)
+                && error.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(error.error.into());
             }
-            let mut connection = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_CREATE
-                    | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-            )?;
-            connection.busy_timeout(std::time::Duration::from_secs(5))?;
-            connection.pragma_update(None, "recursive_triggers", true)?;
-            create_schema(&mut connection)?;
-            Ok(Self { connection })
         }
+        Self::validate_file_without_writing(path)?;
+        let mut connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+        )?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.pragma_update(None, "recursive_triggers", true)?;
+        if schema_state(&connection)? != SchemaState::Current
+            || !has_all_required_indexes(&connection)?
+        {
+            migrate_known_schema(&mut connection)?;
+        }
+        validate_schema(&connection)?;
+        Ok(Self { connection })
     }
 
     pub fn validate_file_without_writing(path: &Path) -> Result<(), CacheError> {
@@ -862,6 +900,128 @@ impl TokenEventCache {
             .collect())
     }
 
+    pub fn clear_provider(&self, provider: AccountProvider, id: &str) -> Result<(), CacheError> {
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "DELETE FROM provider_account_status WHERE provider = ?1 AND account_id = ?2",
+            params![provider.as_str(), id],
+        )?;
+        transaction.execute(
+            "DELETE FROM provider_limit_history WHERE provider = ?1 AND account_id = ?2",
+            params![provider.as_str(), id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_provider_due(&self, provider: AccountProvider, id: &str) -> Result<(), CacheError> {
+        if let Some(mut status) = self.provider_value::<LocalAccountStatus>(provider, id)? {
+            status.fetched_at = None;
+            self.connection.execute("UPDATE provider_account_status SET payload = ?3 WHERE provider = ?1 AND account_id = ?2",
+                params![provider.as_str(), id, serde_json::to_vec(&status)?])?;
+        }
+        Ok(())
+    }
+
+    pub fn provider_value<T: serde::de::DeserializeOwned>(
+        &self,
+        provider: AccountProvider,
+        account_id: &str,
+    ) -> Result<Option<T>, CacheError> {
+        let value = self.connection.query_row(
+            "SELECT payload FROM provider_account_status WHERE provider = ?1 AND account_id = ?2",
+            params![provider.as_str(), account_id], |row| row.get::<_, Vec<u8>>(0),
+        ).optional()?;
+        Ok(value
+            .map(|value| serde_json::from_slice(&value))
+            .transpose()?)
+    }
+
+    pub fn record_provider<T: serde::Serialize>(
+        &self,
+        provider: AccountProvider,
+        account_id: &str,
+        fetched_at: DateTime<Utc>,
+        payload: &T,
+        history: &LimitHistory,
+    ) -> Result<(), CacheError> {
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO provider_account_status VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(provider, account_id) DO UPDATE SET fetched_at = excluded.fetched_at, payload = excluded.payload
+             WHERE excluded.fetched_at >= provider_account_status.fetched_at",
+            params![provider.as_str(), account_id, limit_time(fetched_at), serde_json::to_vec(payload)?],
+        )?;
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO provider_limit_history VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(provider, account_id, series_key, minute) DO UPDATE SET
+                 fetched_at = excluded.fetched_at, used_percent = excluded.used_percent, resets_at = excluded.resets_at
+                 WHERE excluded.fetched_at > provider_limit_history.fetched_at",
+            )?;
+            for (key, samples) in history {
+                for sample in samples
+                    .iter()
+                    .filter(|sample| (0..=100).contains(&sample.used_percent))
+                {
+                    insert.execute(params![
+                        provider.as_str(),
+                        account_id,
+                        key,
+                        sample.fetched_at.timestamp().div_euclid(60),
+                        limit_time(sample.fetched_at),
+                        sample.used_percent,
+                        sample.resets_at.map(limit_time).unwrap_or_default()
+                    ])?;
+                }
+            }
+        }
+        transaction.execute(
+            "DELETE FROM provider_limit_history WHERE minute < ?1",
+            [(Utc::now() - Duration::days(7)).timestamp().div_euclid(60)],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn provider_history(
+        &self,
+        provider: AccountProvider,
+        account_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<LimitHistory, CacheError> {
+        let mut query = self.connection.prepare(
+            "SELECT series_key, fetched_at, used_percent, resets_at FROM provider_limit_history
+             WHERE provider = ?1 AND account_id = ?2 AND minute >= ?3 ORDER BY minute",
+        )?;
+        let mut rows = query.query(params![
+            provider.as_str(),
+            account_id,
+            since.timestamp().div_euclid(60)
+        ])?;
+        let mut history = LimitHistory::new();
+        while let Some(row) = rows.next()? {
+            let date =
+                |index| -> Result<DateTime<Utc>, CacheError> {
+                    Ok(DateTime::parse_from_rfc3339(&row.get::<_, String>(index)?)?
+                        .with_timezone(&Utc))
+                };
+            let reset: String = row.get(3)?;
+            history.entry(row.get(0)?).or_default().push(LimitSample {
+                fetched_at: date(1)?,
+                used_percent: row.get(2)?,
+                resets_at: if reset.is_empty() {
+                    None
+                } else {
+                    Some(date(3)?)
+                },
+            });
+        }
+        Ok(history)
+    }
+
     pub fn last_account_usage(&self) -> Result<Option<CodexAccountUsage>, CacheError> {
         let exists: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'account_status')",
@@ -1230,6 +1390,7 @@ fn source_name(source: TokenSource) -> &'static str {
         TokenSource::All => "all",
         TokenSource::Codex => "codex",
         TokenSource::Claude => "claude",
+        TokenSource::Antigravity => "antigravity",
     }
 }
 
@@ -1238,12 +1399,17 @@ fn parse_source(source: &str) -> Option<TokenSource> {
         "all" => Some(TokenSource::All),
         "codex" => Some(TokenSource::Codex),
         "claude" => Some(TokenSource::Claude),
+        "antigravity" => Some(TokenSource::Antigravity),
         _ => None,
     }
 }
 
 fn cutoff_clause(cutoff: Option<DateTime<Utc>>, clause: &str) -> &str {
     cutoff.map_or("", |_| clause)
+}
+
+fn limit_time(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
 fn unix_timestamp(date: DateTime<Utc>) -> f64 {
@@ -1305,6 +1471,7 @@ fn create_schema(connection: &mut Connection) -> Result<(), CacheError> {
         );",
     )?;
     transaction.execute_batch(WEEKLY_HISTORY_SCHEMA)?;
+    transaction.execute_batch(PROVIDER_SCHEMA)?;
     transaction.commit()?;
     validate_schema(connection)
 }
@@ -1314,6 +1481,7 @@ enum SchemaState {
     Current,
     PreHermes,
     PreWeeklyHistory,
+    PreProviders,
 }
 
 fn schema_state(connection: &Connection) -> Result<SchemaState, CacheError> {
@@ -1336,8 +1504,10 @@ fn schema_state(connection: &Connection) -> Result<SchemaState, CacheError> {
             if state == SchemaState::Current {
                 state = if *table == "hermes_checkpoints" {
                     SchemaState::PreHermes
-                } else {
+                } else if *table == "weekly_usage_history" {
                     SchemaState::PreWeeklyHistory
+                } else {
+                    SchemaState::PreProviders
                 };
             }
         } else {
@@ -1367,6 +1537,35 @@ fn migrate_known_schema(connection: &mut Connection) -> Result<(), CacheError> {
         )?;
     }
     transaction.execute_batch(WEEKLY_HISTORY_SCHEMA)?;
+    transaction.execute_batch(PROVIDER_SCHEMA)?;
+    transaction.execute("INSERT OR IGNORE INTO provider_limit_history
+        SELECT 'codex', 'default', 'weekly', minute, fetched_at, used_percent, resets_at FROM weekly_usage_history", [])?;
+    let has_legacy: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'account_status')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_legacy {
+        let payload = transaction
+            .query_row("SELECT usage FROM account_status WHERE id = 1", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()?;
+        if let Some(usage) =
+            payload.and_then(|payload| serde_json::from_slice::<CodexAccountUsage>(&payload).ok())
+        {
+            let fetched_at = usage.fetched_at;
+            let status = LocalAccountStatus {
+                fetched_at: Some(fetched_at),
+                limits: Some(usage.into()),
+                ..Default::default()
+            };
+            transaction.execute(
+                "INSERT OR IGNORE INTO provider_account_status VALUES ('codex', 'default', ?1, ?2)",
+                params![limit_time(fetched_at), serde_json::to_vec(&status)?],
+            )?;
+        }
+    }
     transaction.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_origin_files_rebuild
             ON origin_files(origin_kind, parser_version, origin_path);
@@ -1525,6 +1724,64 @@ mod tests {
             reset_credits: None,
             fetched_at,
         }
+    }
+
+    #[test]
+    fn migrates_legacy_limits_and_merges_the_most_recent_sample_in_a_minute() {
+        use crate::account::CodexRateLimitWindow;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.sqlite");
+        let cache = TokenEventCache::open_or_create(&path).unwrap();
+        let now = Utc::now();
+        let minute = DateTime::from_timestamp(now.timestamp().div_euclid(60) * 60, 0).unwrap();
+        let legacy = CodexAccountUsage {
+            five_hour_window: None,
+            seven_day_window: Some(CodexRateLimitWindow {
+                used_percent: 21,
+                window_duration_minutes: 10_080,
+                resets_at: now + Duration::days(5),
+            }),
+            fetched_at: minute,
+            reset_credits: None,
+        };
+        cache.record_account_usage(&legacy).unwrap();
+        cache
+            .connection
+            .execute_batch("DROP TABLE provider_account_status; DROP TABLE provider_limit_history;")
+            .unwrap();
+        drop(cache);
+        let cache = TokenEventCache::open_or_create(&path).unwrap();
+        let status = cache
+            .provider_value::<LocalAccountStatus>(AccountProvider::Codex, "default")
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.limits.unwrap().windows[0].used_percent, 21);
+        let newer = LimitSample {
+            fetched_at: minute + Duration::seconds(1),
+            used_percent: 40,
+            resets_at: None,
+        };
+        let older = LimitSample {
+            fetched_at: minute,
+            used_percent: 2,
+            resets_at: None,
+        };
+        cache
+            .record_provider(
+                AccountProvider::Codex,
+                "default",
+                now,
+                &status.fetched_at,
+                &LimitHistory::from([("weekly".into(), vec![newer.clone(), older])]),
+            )
+            .unwrap();
+        assert_eq!(
+            cache
+                .provider_history(AccountProvider::Codex, "default", minute)
+                .unwrap()["weekly"],
+            [newer]
+        );
     }
 
     #[test]
@@ -1901,6 +2158,7 @@ mod tests {
                 "idx_event_records_source_status",
                 "idx_event_records_timestamp",
                 "idx_origin_files_rebuild",
+                "idx_provider_limit_minute",
             ]
         );
 

@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -254,6 +255,122 @@ pub fn parse_claude_file(
         .zip(touched)
         .filter_map(|(event, emit)| emit.then_some(event))
         .collect())
+}
+
+pub fn parse_antigravity_file(
+    path: &Path,
+    start_offset: u64,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Vec<TokenEvent>, ParseError> {
+    let read_error = |source| ParseError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let mut reader = BufReader::new(fs::File::open(path).map_err(read_error)?);
+    let session_id = path
+        .ancestors()
+        .nth(3)
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("Unknown");
+    let mut project = None;
+    let mut line = Vec::new();
+    for _ in 0..10 {
+        line.clear();
+        if is_cancelled() || reader.read_until(b'\n', &mut line).map_err(read_error)? == 0 {
+            break;
+        }
+        if !contains_bytes(&line, b"USER_INPUT") {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_slice::<Value>(&line)
+            && value["type"] == "USER_INPUT"
+        {
+            project = value["content"]
+                .as_str()
+                .and_then(|content| {
+                    let (_, workspaces) = content.split_once("Active Workspaces:")?;
+                    workspaces
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                })
+                .map(str::to_owned);
+            break;
+        }
+    }
+    if start_offset > 0 {
+        reader
+            .seek(SeekFrom::Start(start_offset - 1))
+            .map_err(read_error)?;
+        let mut previous = [0];
+        if reader.read_exact(&mut previous).is_err() || previous != [b'\n'] {
+            return Err(ParseError::RequiresFullFile);
+        }
+    } else {
+        reader.seek(SeekFrom::Start(0)).map_err(read_error)?;
+    }
+
+    let mut events = Vec::new();
+    while !is_cancelled() {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(read_error)? == 0 {
+            break;
+        }
+        if !contains_bytes(&line, b"PLANNER_RESPONSE") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if value["type"] != "PLANNER_RESPONSE"
+            || !matches!(value["status"].as_str(), Some("DONE" | "COMPLETED"))
+        {
+            continue;
+        }
+        let (Some(timestamp), Some(step)) = (
+            value["created_at"].as_str().and_then(parse_timestamp),
+            value["step_index"].as_u64(),
+        ) else {
+            continue;
+        };
+        let usage = TokenUsage::new(
+            int_value(value.get("input_tokens")),
+            0,
+            0,
+            int_value(value.get("cache_read_tokens")),
+            int_value(value.get("output_tokens")),
+            0,
+            None,
+        );
+        if usage.total > 0 {
+            events.push(TokenEvent::new(
+                stable_id(&[
+                    "antigravity",
+                    session_id,
+                    &step.to_string(),
+                    &timestamp.timestamp().to_string(),
+                    &usage.total.to_string(),
+                ]),
+                TokenSource::Antigravity,
+                timestamp,
+                TokenDeviceMetadata::LOCAL_ID,
+                TokenDeviceMetadata::LOCAL_NAME,
+                project.as_deref().unwrap_or("Unknown"),
+                session_id,
+                value["model"].as_str().unwrap_or("Unknown"),
+                usage,
+                path.to_string_lossy(),
+            ));
+        }
+    }
+    Ok(events)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn for_each_json_line(

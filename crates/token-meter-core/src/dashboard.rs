@@ -114,6 +114,9 @@ pub struct DashboardSettings {
     pub claude_projects_path: Option<String>,
     pub hermes_database_path: Option<String>,
     pub codex_executable_path: Option<String>,
+    pub antigravity_brain_path: Option<String>,
+    pub antigravity_executable_path: Option<String>,
+    pub claude_executable_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -367,6 +370,9 @@ where
             claude_projects_path: settings.claude_projects_path.clone(),
             hermes_database_path: settings.hermes_database_path.clone(),
             codex_executable_path: settings.codex_executable_path.clone(),
+            antigravity_brain_path: settings.antigravity_brain_path.clone(),
+            antigravity_executable_path: settings.antigravity_executable_path.clone(),
+            claude_executable_path: settings.claude_executable_path.clone(),
         },
     })
 }
@@ -827,6 +833,12 @@ mod tests {
             claude_projects_path: None,
             hermes_database_path: None,
             codex_executable_path: None,
+            accounts: Default::default(),
+            active_accounts: Default::default(),
+            antigravity_active_login_id: None,
+            antigravity_brain_path: None,
+            antigravity_executable_path: None,
+            claude_executable_path: None,
         }
     }
 
@@ -1024,6 +1036,9 @@ mod tests {
                 claude_projects_path: None,
                 hermes_database_path: None,
                 codex_executable_path: None,
+                antigravity_brain_path: None,
+                antigravity_executable_path: None,
+                claude_executable_path: None,
             },
         };
         let json = serde_json::to_value(DashboardSnapshotDto::from(snapshot)).unwrap();
