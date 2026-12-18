@@ -527,9 +527,7 @@ impl<R: BufRead> Read for MultiFrameZstdReader<R> {
                 }
                 self.decoder
                     .decode_blocks(&mut self.input, BlockDecodingStrategy::UptoBytes(buf.len()))
-                    .map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-                    })?;
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
                 if self.decoder.can_collect() == 0 && self.decoder.is_finished() {
                     self.in_frame = false;
                     continue;

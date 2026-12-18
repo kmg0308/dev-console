@@ -2877,11 +2877,9 @@ printf '%s
                 .iter()
                 .any(|status| status.label == "Antigravity CLI" && status.scanned_file_count == 1)
         );
-        assert!(
-            scan.source_statuses.iter().any(|status| {
-                status.label == "Antigravity (Orca)" && status.scanned_file_count == 1
-            })
-        );
+        assert!(scan.source_statuses.iter().any(|status| {
+            status.label == "Antigravity (Orca)" && status.scanned_file_count == 1
+        }));
         assert!(scan.source_statuses.iter().any(|status| {
             status.label == "Codex sessions (Orca)" && status.scanned_file_count == 1
         }));

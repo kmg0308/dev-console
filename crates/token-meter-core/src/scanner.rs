@@ -191,9 +191,11 @@ impl<'a> TokenLogScanner<'a> {
                         root.path.join("archived_sessions"),
                     )
                 }))
-                .chain(self.orca_codex_homes().into_iter().map(|home| {
-                    (home.join("sessions"), home.join("archived_sessions"))
-                }));
+                .chain(
+                    self.orca_codex_homes()
+                        .into_iter()
+                        .map(|home| (home.join("sessions"), home.join("archived_sessions"))),
+                );
             for (sessions_root, archive_root) in pairs {
                 let sessions_root = canonical_or_owned(&sessions_root);
                 let archive_root = canonical_or_owned(&archive_root);
@@ -675,9 +677,7 @@ impl<'a> TokenLogScanner<'a> {
         };
         let mut homes = entries
             .filter_map(Result::ok)
-            .filter(|entry| {
-                !is_hidden(entry) && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            })
+            .filter(|entry| !is_hidden(entry) && entry.file_type().is_ok_and(|kind| kind.is_dir()))
             .map(|entry| entry.path().join("home"))
             .filter(|home| home.is_dir())
             .collect::<Vec<_>>();
@@ -1584,8 +1584,11 @@ mod tests {
         scan_roots.antigravity_cli_brain = Some(cli_brain);
         scan_roots.antigravity_orca_sessions = Some(orca_sessions.clone());
 
-        let scanner =
-            TokenLogScanner::new(scan_roots, TokenDeviceMetadata::local_fallback(), Some(&cache));
+        let scanner = TokenLogScanner::new(
+            scan_roots,
+            TokenDeviceMetadata::local_fallback(),
+            Some(&cache),
+        );
         let result = scanner.scan(None, None, || false);
         assert_eq!(result.parse_error_count, 0);
         assert_eq!(result.events.len(), 4);
@@ -1636,13 +1639,9 @@ mod tests {
 
         let scanner = TokenLogScanner::new(scan_roots, TokenDeviceMetadata::local_fallback(), None);
         let result = scanner.scan(None, None, || false);
-        assert!(
-            !result
-                .source_statuses
-                .iter()
-                .any(|status| status.label == "Antigravity CLI"
-                    || status.label == "Antigravity (Orca)")
-        );
+        assert!(!result.source_statuses.iter().any(
+            |status| status.label == "Antigravity CLI" || status.label == "Antigravity (Orca)"
+        ));
         assert!(
             result
                 .source_statuses
@@ -1666,8 +1665,11 @@ mod tests {
             .unwrap();
 
         let cache = TokenEventCache::open_or_create(&dir.path().join("cache.sqlite")).unwrap();
-        let scanner =
-            TokenLogScanner::new(scan_roots, TokenDeviceMetadata::local_fallback(), Some(&cache));
+        let scanner = TokenLogScanner::new(
+            scan_roots,
+            TokenDeviceMetadata::local_fallback(),
+            Some(&cache),
+        );
         let first = scanner.scan(None, None, || false);
         assert_eq!(first.events.len(), 1);
         assert_eq!(first.events[0].usage.total, 42);
@@ -1697,7 +1699,10 @@ mod tests {
     fn orca_codex_fallback_scans_distinct_homes_and_deduplicates_symlinks() {
         let dir = tempdir().unwrap();
         let mut scan_roots = roots(dir.path());
-        write_codex(&configured(&scan_roots.codex_sessions).join("main.jsonl"), 10);
+        write_codex(
+            &configured(&scan_roots.codex_sessions).join("main.jsonl"),
+            10,
+        );
         write_codex(
             &configured(&scan_roots.codex_archive).join("main-arch.jsonl"),
             20,
@@ -1706,7 +1711,10 @@ mod tests {
         let orca_accounts = dir.path().join("orca/codex-accounts");
         let distinct_home = orca_accounts.join("acct-distinct/home");
         write_codex(&distinct_home.join("sessions/fallback.jsonl"), 30);
-        write_codex(&distinct_home.join("archived_sessions/fallback-arch.jsonl"), 40);
+        write_codex(
+            &distinct_home.join("archived_sessions/fallback-arch.jsonl"),
+            40,
+        );
 
         #[cfg(unix)]
         {
