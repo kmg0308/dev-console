@@ -45,6 +45,8 @@ pub struct TokenMeterState {
     legacy_preferences: Option<PathBuf>,
     codex_home_env: Option<PathBuf>,
     claude_home_env: Option<PathBuf>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    config_dir_env: Option<PathBuf>,
     account_logins: providers::AccountLogins,
     account_executable: Option<OsString>,
     local_device_name: String,
@@ -348,6 +350,16 @@ impl TokenMeterState {
             claude_home_env: std::env::var_os("CLAUDE_CONFIG_DIR")
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute() && !is_isolated),
+            #[cfg(target_os = "windows")]
+            config_dir_env: std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && !is_isolated),
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            config_dir_env: std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && !is_isolated),
+            #[cfg(target_os = "macos")]
+            config_dir_env: None,
             account_logins: Default::default(),
             account_executable: None,
             home_dir,
@@ -929,9 +941,37 @@ impl TokenMeterState {
                 .map(PathBuf::from)
                 .or_else(|| self.default_source_path(".hermes/state.db")),
             codex_homes: roots(AccountProvider::Codex),
+            codex_orca_accounts: self
+                .default_orca_data_dir()
+                .map(|dir| dir.join("codex-accounts")),
             claude_profile_projects: roots(AccountProvider::Claude),
             antigravity_brains: roots(AccountProvider::Antigravity),
+            antigravity_cli_brain: self.default_source_path(".gemini/antigravity-cli/brain"),
+            antigravity_orca_sessions: self
+                .default_orca_data_dir()
+                .map(|dir| dir.join("agy-sessions")),
         }
+    }
+
+    fn default_orca_data_dir(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        return Some(self.home_dir.join("Library/Application Support/orca"));
+
+        #[cfg(target_os = "windows")]
+        return Some(
+            self.config_dir_env
+                .clone()
+                .unwrap_or_else(|| self.home_dir.join("AppData/Roaming"))
+                .join("orca"),
+        );
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        return Some(
+            self.config_dir_env
+                .clone()
+                .unwrap_or_else(|| self.home_dir.join(".config"))
+                .join("orca"),
+        );
     }
 
     fn codex_home(&self, settings: &TokenMeterSettings) -> Option<PathBuf> {
@@ -1573,6 +1613,7 @@ mod tests {
             legacy_preferences: None,
             codex_home_env: None,
             claude_home_env: None,
+            config_dir_env: None,
             account_logins: Default::default(),
             account_executable: Some(root.join("missing-codex").into_os_string()),
             local_device_name: "Test device".into(),
@@ -2175,6 +2216,22 @@ printf '%s
         );
         assert_eq!(roots.claude_projects, Some(home.join(".claude/projects")));
         assert_eq!(roots.hermes_database, Some(home.join(".hermes/state.db")));
+        assert_eq!(
+            roots.antigravity_cli_brain,
+            Some(home.join(".gemini/antigravity-cli/brain"))
+        );
+        assert_eq!(
+            roots.antigravity_orca_sessions,
+            state
+                .default_orca_data_dir()
+                .map(|dir| dir.join("agy-sessions"))
+        );
+        assert_eq!(
+            roots.codex_orca_accounts,
+            state
+                .default_orca_data_dir()
+                .map(|dir| dir.join("codex-accounts"))
+        );
     }
 
     #[test]
@@ -2310,6 +2367,10 @@ printf '%s
             roots.hermes_database,
             Some(source_root.join("hermes/state.db"))
         );
+        assert!(roots.antigravity_brains.is_empty());
+        assert_eq!(roots.antigravity_cli_brain, None);
+        assert_eq!(roots.antigravity_orca_sessions, None);
+        assert_eq!(roots.codex_orca_accounts, None);
         assert!(state.cleanup_proofs(&settings, "default").is_err());
         assert!(
             state
@@ -2760,5 +2821,67 @@ printf '%s
             30
         );
         assert!(state.cleanup_apply(preview.plan_id).is_err());
+    }
+
+    #[test]
+    fn host_scans_orca_antigravity_cli_brain_and_codex_fallback_alongside_brain_override() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = state(directory.path());
+        let custom_brain = directory.path().join("custom-agy-brain");
+        let write_agy = |brain: &Path, conv_id: &str, tokens: i64| {
+            let logs = brain.join(conv_id).join(".system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            let line = format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"step_index\":1,\"created_at\":\"2026-12-18T03:49:14Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":{tokens},\"output_tokens\":0,\"cache_read_tokens\":0}}\n"
+            );
+            fs::write(logs.join("transcript_full.jsonl"), line).unwrap();
+        };
+        write_agy(&custom_brain, "conv-custom", 10);
+        write_agy(
+            &state.home_dir.join(".gemini/antigravity-cli/brain"),
+            "conv-cli",
+            20,
+        );
+        let orca_dir = state.default_orca_data_dir().unwrap();
+        write_agy(
+            &orca_dir.join("agy-sessions/session-1/brain"),
+            "conv-orca",
+            30,
+        );
+        write_codex_session(
+            &orca_dir.join("codex-accounts/acct-1/home/sessions/fallback.jsonl"),
+            "2026-12-18T03:49:14.000Z",
+            40,
+        );
+
+        let mut settings = state.load_settings().unwrap();
+        settings.antigravity_brain_path = Some(custom_brain.to_string_lossy().into_owned());
+        let scan = state
+            .scan(&settings, false, None, None, true, || false)
+            .unwrap();
+        assert_eq!(scan.parse_error_count, 0);
+        assert_eq!(
+            scan.events
+                .iter()
+                .map(|event| event.usage.total)
+                .sum::<i64>(),
+            100
+        );
+        assert!(
+            scan.source_statuses
+                .iter()
+                .any(|status| status.label == "Antigravity brain" && status.scanned_file_count == 1)
+        );
+        assert!(
+            scan.source_statuses
+                .iter()
+                .any(|status| status.label == "Antigravity CLI" && status.scanned_file_count == 1)
+        );
+        assert!(scan.source_statuses.iter().any(|status| {
+            status.label == "Antigravity (Orca)" && status.scanned_file_count == 1
+        }));
+        assert!(scan.source_statuses.iter().any(|status| {
+            status.label == "Codex sessions (Orca)" && status.scanned_file_count == 1
+        }));
     }
 }

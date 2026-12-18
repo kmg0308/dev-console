@@ -1174,6 +1174,7 @@ mod tests {
         let mut state = TokenMeterState::new(home, root.join(device).join("data"), None);
         state.codex_home_env = None;
         state.claude_home_env = None;
+        state.config_dir_env = None;
         state.local_device_name = device.into();
         state
     }

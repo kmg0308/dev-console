@@ -383,6 +383,9 @@ fn for_each_json_line(
     if is_cancelled() {
         return Ok(());
     }
+    if is_zstd_jsonl(path) {
+        return for_each_zstd_json_line(path, start_offset, is_cancelled, handle);
+    }
     let data = fs::read(path).map_err(|source| ParseError::Read {
         path: path.to_owned(),
         source,
@@ -417,6 +420,128 @@ fn for_each_json_line(
         }
     }
     Ok(())
+}
+
+fn is_zstd_jsonl(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+fn for_each_zstd_json_line(
+    path: &Path,
+    start_offset: u64,
+    is_cancelled: &impl Fn() -> bool,
+    mut handle: impl FnMut(usize, bool, &Map<String, Value>) -> Result<(), ParseError>,
+) -> Result<(), ParseError> {
+    if start_offset > 0 {
+        return Err(ParseError::RequiresFullFile);
+    }
+    let read_error = |source| ParseError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let file = fs::File::open(path).map_err(read_error)?;
+    let mut reader = BufReader::new(MultiFrameZstdReader::new(BufReader::new(file)));
+    let mut line = Vec::new();
+    let mut logical_index = 0;
+    let mut checked_bytes = 0;
+
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line).map_err(read_error)?;
+        if read == 0 {
+            break;
+        }
+        checked_bytes += read;
+        if checked_bytes >= 16_384 {
+            if is_cancelled() {
+                return Ok(());
+            }
+            checked_bytes = 0;
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let index = logical_index;
+        logical_index += 1;
+        if let Ok(Value::Object(object)) = serde_json::from_slice(&line) {
+            handle(index, true, &object)?;
+        }
+    }
+    Ok(())
+}
+
+struct MultiFrameZstdReader<R: BufRead> {
+    input: R,
+    decoder: ruzstd::decoding::FrameDecoder,
+    in_frame: bool,
+}
+
+impl<R: BufRead> MultiFrameZstdReader<R> {
+    fn new(input: R) -> Self {
+        Self {
+            input,
+            decoder: ruzstd::decoding::FrameDecoder::new(),
+            in_frame: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for MultiFrameZstdReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use ruzstd::decoding::{
+            BlockDecodingStrategy,
+            errors::{FrameDecoderError, ReadFrameHeaderError},
+        };
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.in_frame {
+                if self.input.fill_buf()?.is_empty() {
+                    return Ok(0);
+                }
+                match self.decoder.init(&mut self.input) {
+                    Ok(()) => self.in_frame = true,
+                    Err(FrameDecoderError::ReadFrameHeaderError(
+                        ReadFrameHeaderError::SkipFrame { length, .. },
+                    )) => {
+                        let mut skip = (&mut self.input).take(u64::from(length));
+                        std::io::copy(&mut skip, &mut std::io::sink())?;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+                    }
+                }
+            }
+            if self.decoder.can_collect() == 0 {
+                if self.decoder.is_finished() {
+                    self.in_frame = false;
+                    continue;
+                }
+                self.decoder
+                    .decode_blocks(&mut self.input, BlockDecodingStrategy::UptoBytes(buf.len()))
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                if self.decoder.can_collect() == 0 && self.decoder.is_finished() {
+                    self.in_frame = false;
+                    continue;
+                }
+            }
+            let read = self.decoder.read(buf)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            if self.decoder.is_finished() {
+                self.in_frame = false;
+            }
+        }
+    }
 }
 
 fn line_start_index(data: &[u8], start_offset: u64) -> Result<usize, ParseError> {
@@ -529,7 +654,10 @@ fn uuid_v7_timestamp(value: &str) -> Option<u64> {
 }
 
 fn session_id_from_file_name(file_name: &str) -> String {
-    file_name.replace(".jsonl", "")
+    file_name
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| file_name.strip_suffix(".jsonl"))
+        .map_or_else(|| file_name.replace(".jsonl", ""), str::to_owned)
 }
 
 fn stable_id(parts: &[&str]) -> String {
@@ -732,5 +860,57 @@ mod tests {
             session_id_from_file_name(Path::new("sample.jsonl").to_str().unwrap()),
             "sample"
         );
+        assert_eq!(
+            session_id_from_file_name("rollout-2026-04-06-abc.jsonl.zst"),
+            "rollout-2026-04-06-abc"
+        );
+    }
+
+    #[test]
+    fn codex_zstd_archive_matches_uncompressed_session_and_stable_ids() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let first_frame = concat!(
+            "{\"timestamp\":\"2026-04-06T16:09:11.000Z\",\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/tmp/project\",\"model\":\"gpt-5\"}}\n",
+            "\n",
+            "{\"timestamp\":\"2026-04-06T16:09:12.000Z\",\"payload\":{\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":20,\"output_tokens\":15,\"total_tokens\":115}}}}\n",
+        );
+        let second_frame = "{\"timestamp\":\"2026-04-06T16:09:20.000Z\",\"payload\":{\"info\":{\"total_token_usage\":{\"input_tokens\":150,\"cached_input_tokens\":30,\"output_tokens\":25,\"total_tokens\":175}}}}\n";
+        let full_text = format!("{first_frame}{second_frame}");
+        let plain_path = dir.path().join("rollout-2026-04-06-abc.jsonl");
+        let zst_path = dir.path().join("rollout-2026-04-06-abc.jsonl.zst");
+        fs::write(&plain_path, &full_text).unwrap();
+        let mut compressed = compress_to_vec(first_frame.as_bytes(), CompressionLevel::Fastest);
+        compressed.extend(compress_to_vec(
+            second_frame.as_bytes(),
+            CompressionLevel::Fastest,
+        ));
+        fs::write(&zst_path, compressed).unwrap();
+
+        let plain = parse_codex_file(&plain_path, 0, || false).unwrap();
+        let zstd = parse_codex_file(&zst_path, 0, || false).unwrap();
+        assert_eq!(plain.len(), 2);
+        assert_eq!(zstd.len(), 2);
+        for (left, right) in plain.iter().zip(&zstd) {
+            assert_eq!(left.id, right.id);
+            assert_eq!(left.session_id, right.session_id);
+            assert_eq!(left.model, right.model);
+            assert_eq!(left.project_path, right.project_path);
+            assert_eq!(left.timestamp, right.timestamp);
+            assert_eq!(left.usage, right.usage);
+        }
+        assert!(matches!(
+            parse_codex_file(&zst_path, 10, || false),
+            Err(ParseError::RequiresFullFile)
+        ));
+
+        let corrupt = dir.path().join("corrupt.jsonl.zst");
+        fs::write(&corrupt, b"not-zstd").unwrap();
+        assert!(matches!(
+            parse_codex_file(&corrupt, 0, || false),
+            Err(ParseError::Read { .. })
+        ));
     }
 }
