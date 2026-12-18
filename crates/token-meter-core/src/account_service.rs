@@ -28,13 +28,15 @@ use thiserror::Error;
 const INITIALIZE: &[u8] = concat!(
     r#"{"method":"initialize","id":1,"params":{"clientInfo":{"name":"tokenmeter","title":"TokenMeter","version":""#,
     env!("CARGO_PKG_VERSION"),
-    "\"}}}\n"
+    "\"},\"capabilities\":{\"experimentalApi\":true}}}\n"
 )
 .as_bytes();
 const READ_RATE_LIMITS: &[u8] =
     b"{\"method\":\"initialized\"}\n{\"method\":\"account/rateLimits/read\",\"id\":2}\n{\"method\":\"account/read\",\"id\":3,\"params\":{\"refreshToken\":false}}\n";
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const IDENTITY_GRACE: Duration = Duration::from_secs(1);
+const FILE_AUTH: &str = "cli_auth_credentials_store=file";
 const PROCESS_EXIT_GRACE: Duration = Duration::from_millis(100);
 #[cfg(target_os = "macos")]
 const CHATGPT_CODEX_CLI: &str = "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
@@ -59,21 +61,26 @@ pub fn fetch_codex_account_usage(
     configured_executable: Option<&OsStr>,
     timeout: Duration,
 ) -> Result<CodexAccountUsage, CodexAccountUsageServiceError> {
-    fetch_codex_profile(configured_executable, None, timeout)?.usage
+    fetch_codex_profile(configured_executable, None, false, timeout)?.usage
 }
 
 pub struct CodexProfileStatus {
     pub identity: Option<CodexAccountIdentity>,
+    pub signed_out: bool,
     pub usage: Result<CodexAccountUsage, CodexAccountUsageServiceError>,
 }
 
 pub fn fetch_codex_profile(
     configured_executable: Option<&OsStr>,
     codex_home: Option<&Path>,
+    managed: bool,
     timeout: Duration,
 ) -> Result<CodexProfileStatus, CodexAccountUsageServiceError> {
     let executable = account_executable(configured_executable)?;
     let mut command = Command::new(&executable);
+    if managed {
+        command.args(["-c", FILE_AUTH]).env_remove("OPENAI_API_KEY");
+    }
     command
         .args(["app-server", "--stdio"])
         .stdin(Stdio::piped())
@@ -128,7 +135,7 @@ pub fn login_codex_account(
     let executable = account_executable(executable).map_err(|error| error.to_string())?;
     let (status, _) = run_cli(
         &executable,
-        &["login"],
+        &["-c", FILE_AUTH, "login"],
         Some(("CODEX_HOME", home)),
         Duration::from_secs(300),
         cancelled,
@@ -285,6 +292,7 @@ fn exchange(
     let mut usage = None;
     let mut identity = None;
     let mut identity_received = false;
+    let mut signed_out = false;
     let mut identity_deadline = None;
     let mut successful_exit_deadline: Option<Instant> = None;
 
@@ -293,31 +301,39 @@ fn exchange(
             || identity_deadline.is_some_and(|deadline| Instant::now() >= deadline))
             && let Some(usage) = usage.take()
         {
-            return Ok(CodexProfileStatus { identity, usage });
+            return Ok(CodexProfileStatus {
+                identity,
+                usage,
+                signed_out,
+            });
         }
-        let remaining = timeout
+        let Some(remaining) = timeout
             .checked_sub(started.elapsed())
-            .or_else(|| usage.as_ref().map(|_| Duration::ZERO))
-            .ok_or(CodexAccountUsageServiceError::TimedOut)?;
-        if remaining.is_zero()
-            && let Some(usage) = usage
-        {
-            return Ok(CodexProfileStatus { identity, usage });
-        }
+            .filter(|time| !time.is_zero())
+        else {
+            return finish_profile(
+                identity,
+                signed_out,
+                usage,
+                CodexAccountUsageServiceError::TimedOut,
+            );
+        };
         let mut wait = remaining.min(PROCESS_POLL_INTERVAL);
         if let Some(deadline) = successful_exit_deadline {
-            let drain_remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(CodexAccountUsageServiceError::ConnectionClosed)?;
+            let Some(drain_remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return finish_profile(
+                    identity,
+                    signed_out,
+                    usage,
+                    CodexAccountUsageServiceError::ConnectionClosed,
+                );
+            };
             wait = wait.min(drain_remaining);
         }
         let line = match lines.recv_timeout(wait) {
             Ok(Ok(line)) => line,
             Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return usage.map_or_else(
-                    || Err(closed(child)),
-                    |usage| Ok(CodexProfileStatus { identity, usage }),
-                );
+                return finish_profile(identity, signed_out, usage, closed(child));
             }
             Err(mpsc::RecvTimeoutError::Timeout) if successful_exit_deadline.is_some() => continue,
             Err(mpsc::RecvTimeoutError::Timeout) => match child.try_wait() {
@@ -347,19 +363,50 @@ fn exchange(
             }
             Some(2) if initialized => {
                 usage = Some(parse_rate_limits_response(&line, Utc::now()).map_err(Into::into));
-                identity_deadline = Some(Instant::now() + PROCESS_EXIT_GRACE);
+                identity_deadline = Some(Instant::now() + IDENTITY_GRACE);
             }
             Some(3) if initialized => {
                 identity_received = true;
-                identity = serde_json::from_slice::<serde_json::Value>(&line)
-                    .ok()
-                    .and_then(|value| {
-                        serde_json::from_value(value["result"]["account"].clone()).ok()
-                    });
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
+                    && let Some(account) = value.pointer("/result/account")
+                {
+                    signed_out = account.is_null();
+                    identity = serde_json::from_value::<CodexAccountIdentity>(account.clone())
+                        .ok()
+                        .map(|mut identity| {
+                            identity.user_id = value
+                                .pointer("/result/userId")
+                                .and_then(|id| id.as_str())
+                                .map(str::to_owned);
+                            if let Some(workspace_id) = value
+                                .pointer("/result/workspaceRouting/chatgptAccountId")
+                                .and_then(|id| id.as_str())
+                            {
+                                identity.account_id = Some(workspace_id.into());
+                            }
+                            identity
+                        });
+                }
             }
             _ => {}
         }
     }
+}
+
+fn finish_profile(
+    identity: Option<CodexAccountIdentity>,
+    signed_out: bool,
+    usage: Option<Result<CodexAccountUsage, CodexAccountUsageServiceError>>,
+    error: CodexAccountUsageServiceError,
+) -> Result<CodexProfileStatus, CodexAccountUsageServiceError> {
+    if usage.is_none() && identity.is_none() && !signed_out {
+        return Err(error);
+    }
+    Ok(CodexProfileStatus {
+        identity,
+        signed_out,
+        usage: usage.unwrap_or(Err(error)),
+    })
 }
 
 struct OutputReaders {
@@ -637,6 +684,7 @@ mod tests {
         let profile = fetch_codex_profile(
             Some(success.as_os_str()),
             Some(&account_dir),
+            false,
             Duration::from_secs(2),
         )
         .unwrap();

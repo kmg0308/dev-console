@@ -60,6 +60,7 @@ struct DashboardData {
 struct PendingCleanup {
     id: Uuid,
     plan: CodexSessionCleanupPlan,
+    account_id: String,
     codex_home: PathBuf,
 }
 
@@ -90,6 +91,13 @@ pub struct AccountSnapshot {
     weekly_history: Vec<WeeklyUsageSample>,
     #[serde(skip_serializing_if = "Option::is_none")]
     history_error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupTarget {
+    id: String,
+    path: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -286,11 +294,20 @@ pub fn token_meter_set_show_full_numbers(
 }
 
 #[tauri::command(async)]
+pub fn token_meter_cleanup_targets(
+    state: State<'_, TokenMeterState>,
+) -> Result<Vec<CleanupTarget>, String> {
+    let settings = state.load_settings()?;
+    Ok(state.cleanup_targets(&settings))
+}
+
+#[tauri::command(async)]
 pub fn token_meter_cleanup_preview(
     state: State<'_, TokenMeterState>,
     older_than_days: u32,
+    account_id: Option<String>,
 ) -> Result<CleanupPreviewResult, String> {
-    state.with_lock(|state| state.cleanup_preview(older_than_days))
+    state.with_lock(|state| state.cleanup_preview(older_than_days, account_id.as_deref()))
 }
 
 #[tauri::command(async)]
@@ -951,9 +968,36 @@ impl TokenMeterState {
         Some(self.home_dir.join(relative))
     }
 
-    fn cleanup_preview(&self, retention_days: u32) -> Result<CleanupPreviewResult, String> {
+    fn cleanup_targets(&self, settings: &TokenMeterSettings) -> Vec<CleanupTarget> {
+        if self.source_isolation_root.is_some() {
+            return Vec::new();
+        }
+        settings
+            .profiles(AccountProvider::Codex)
+            .filter_map(|profile| {
+                let path = self.profile_dir(settings, &profile)?;
+                path.is_dir().then(|| CleanupTarget {
+                    id: profile.id,
+                    path: path.to_string_lossy().into_owned(),
+                })
+            })
+            .collect()
+    }
+
+    fn cleanup_preview(
+        &self,
+        retention_days: u32,
+        account_id: Option<&str>,
+    ) -> Result<CleanupPreviewResult, String> {
         let settings = self.load_settings()?;
-        let (codex_home, evidence, sync_keys) = self.cleanup_proofs(&settings)?;
+        let targets = self.cleanup_targets(&settings);
+        let account_id = account_id
+            .or(match targets.as_slice() {
+                [target] => Some(target.id.as_str()),
+                _ => None,
+            })
+            .ok_or("Choose a local Codex folder for cleanup.")?;
+        let (codex_home, evidence, sync_keys) = self.cleanup_proofs(&settings, account_id)?;
         let plan = plan_codex_session_cleanup(&evidence, &sync_keys, retention_days, Utc::now());
         let result = CleanupPreviewResult {
             plan_id: Uuid::new_v4(),
@@ -968,6 +1012,7 @@ impl TokenMeterState {
         *pending = Some(PendingCleanup {
             id: result.plan_id,
             plan,
+            account_id: account_id.into(),
             codex_home,
         });
         Ok(result)
@@ -984,7 +1029,8 @@ impl TokenMeterState {
         let pending = plans.take().expect("matching cleanup plan exists");
         drop(plans);
         let settings = self.load_settings()?;
-        let (codex_home, evidence, sync_keys) = self.cleanup_proofs(&settings)?;
+        let (codex_home, evidence, sync_keys) =
+            self.cleanup_proofs(&settings, &pending.account_id)?;
         if !crate::platform_paths_equal(&pending.codex_home, &codex_home) {
             return Err("The selected Codex folder changed. Preview cleanup again.".into());
         }
@@ -1010,6 +1056,7 @@ impl TokenMeterState {
     fn cleanup_proofs(
         &self,
         settings: &TokenMeterSettings,
+        account_id: &str,
     ) -> Result<(PathBuf, Vec<CodexSessionEvidence>, BTreeSet<String>), String> {
         if self.source_isolation_root.is_some() {
             return Err("Session cleanup is disabled in updater QA.".to_owned());
@@ -1021,13 +1068,9 @@ impl TokenMeterState {
         if !Path::new(sync_folder).is_dir() {
             return Err("The configured sync folder is unavailable.".to_owned());
         }
-        let selected = settings
-            .active_accounts
-            .get(&AccountProvider::Codex)
-            .map_or("default", String::as_str);
         let profile = settings
             .profiles(AccountProvider::Codex)
-            .find(|profile| profile.id == selected)
+            .find(|profile| profile.id == account_id)
             .ok_or("Select a local Codex profile before cleaning sessions.")?;
         let codex_home = self.profile_dir(settings, &profile).ok_or_else(|| {
             "Configure an absolute Codex home before cleaning sessions.".to_owned()
@@ -1176,7 +1219,7 @@ fn update_account_if_current(
 }
 
 fn fetch_account(executable: Option<&OsStr>, home: Option<&Path>) -> DashboardAccountState {
-    fetch_codex_profile(executable, home, Duration::from_secs(15))
+    fetch_codex_profile(executable, home, false, Duration::from_secs(15))
         .and_then(|result| result.usage)
         .map(DashboardAccountState::Available)
         .unwrap_or_else(|_| {
@@ -1828,7 +1871,6 @@ printf '%s
         fs::create_dir_all(&collector.data_dir).unwrap();
         fs::write(collector.data_dir.join("background-enabled"), []).unwrap();
         background::collect_enabled(&collector).unwrap();
-        background::collect_enabled(&collector).unwrap();
 
         let app = state(directory.path());
         let snapshot = app.account_snapshot().unwrap();
@@ -1836,6 +1878,15 @@ printf '%s
         assert_eq!(snapshot.weekly_history[0].used_percent, 22);
         assert_eq!(snapshot.codex_account.status, "available");
         assert!(usage_index::last_scan(&app.cache_path()).unwrap().is_some());
+
+        background::collect_enabled(&collector).unwrap();
+        let history = app.account_snapshot().unwrap().weekly_history;
+        assert!((1..=2).contains(&history.len()));
+        assert!(history.iter().all(|sample| sample.used_percent == 22));
+        assert!(history.windows(2).all(|pair| {
+            pair[0].fetched_at.timestamp().div_euclid(60)
+                < pair[1].fetched_at.timestamp().div_euclid(60)
+        }));
     }
 
     #[test]
@@ -2259,7 +2310,7 @@ printf '%s
             roots.hermes_database,
             Some(source_root.join("hermes/state.db"))
         );
-        assert!(state.cleanup_proofs(&settings).is_err());
+        assert!(state.cleanup_proofs(&settings, "default").is_err());
         assert!(
             state
                 .scan(&settings, false, None, None, true, || false)
@@ -2662,7 +2713,27 @@ printf '%s
             })
             .unwrap();
 
-        let preview = state.cleanup_preview(1).unwrap();
+        let preview = state.cleanup_preview(1, None).unwrap();
+        let another = codex_home.with_file_name("other-codex");
+        fs::create_dir_all(&another).unwrap();
+        state
+            .with_settings(|settings| {
+                settings
+                    .accounts
+                    .push(token_meter_core::settings::ProviderAccountProfile {
+                        id: "another".into(),
+                        data_dir: Some(another.to_string_lossy().into_owned()),
+                        ..token_meter_core::settings::ProviderAccountProfile::default_for(
+                            AccountProvider::Codex,
+                        )
+                    });
+                settings
+                    .active_accounts
+                    .insert(AccountProvider::Codex, "another".into());
+                settings.save(&state.settings_path()).map_err(string_error)
+            })
+            .unwrap();
+        assert!(state.cleanup_preview(1, None).is_err());
         assert_eq!(preview.candidate_count, 1);
         assert_ne!(preview.total_bytes, "0");
         assert!(state.cleanup_apply(Uuid::new_v4()).is_err());

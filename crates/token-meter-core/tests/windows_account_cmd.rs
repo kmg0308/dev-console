@@ -9,6 +9,7 @@ fn main() {
     };
     use token_meter_core::account_service::{
         CodexAccountUsageServiceError, fetch_codex_account_usage, fetch_codex_profile,
+        login_codex_account,
     };
 
     match env::args_os().nth(1).as_deref() {
@@ -56,8 +57,9 @@ fn main() {
         env::set_var("PATHEXT", ".CMD;.EXE;.BAT");
     }
 
+    login_codex_account(None, directory.path(), || false).unwrap();
     let profile =
-        fetch_codex_profile(None, Some(directory.path()), Duration::from_secs(2)).unwrap();
+        fetch_codex_profile(None, Some(directory.path()), true, Duration::from_secs(2)).unwrap();
     assert_eq!(
         profile.identity.unwrap().account_id.as_deref(),
         Some("fixture-account")
@@ -124,10 +126,18 @@ fn assert_process_stopped(pid: u32) {
 fn fixture() {
     use std::io::{BufRead, Write};
 
-    assert_eq!(
-        std::env::args().skip(2).collect::<Vec<_>>(),
-        ["app-server", "--stdio"]
-    );
+    let args: Vec<_> = std::env::args().skip(2).collect();
+    let command = if args.starts_with(&["-c".into(), "cli_auth_credentials_store=file".into()]) {
+        assert!(std::env::var_os("CODEX_HOME").is_some());
+        &args[2..]
+    } else {
+        args.as_slice()
+    };
+    if command == ["login"] {
+        assert_eq!(args.len(), 3);
+        return;
+    }
+    assert_eq!(command, ["app-server", "--stdio"]);
     let mut input = std::io::BufReader::new(std::io::stdin());
     let mut line = String::new();
     input.read_line(&mut line).unwrap();

@@ -7,6 +7,8 @@ use thiserror::Error;
 pub struct CodexAccountIdentity {
     #[serde(alias = "chatgptAccountId")]
     pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
     pub email: Option<String>,
     pub plan_type: Option<String>,
     pub workspace_name: Option<String>,

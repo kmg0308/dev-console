@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn device_buckets_follow_source_and_device_filters_on_the_wire() {
+    fn bucket_groups_follow_source_and_device_filters_on_the_wire() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("usage.sqlite");
         let settings = TokenMeterSettings::load_or_import(
@@ -574,6 +574,7 @@ mod tests {
                 ("a", "mac", TokenSource::Codex, 9_007_199_254_740_993i64),
                 ("b", "mac", TokenSource::Claude, 20),
                 ("c", "pc", TokenSource::Codex, 30),
+                ("d", "mac", TokenSource::Antigravity, 40),
             ]
             .into_iter()
             .map(|(id, device, source, total)| {
@@ -594,19 +595,37 @@ mod tests {
             ..ScanResult::default()
         };
         publish(&cache, scan, None, || false).unwrap();
-        for (source, device, expected) in [
+        for (source, device, expected_devices, expected_sources) in [
             (
                 TokenSource::All,
                 None,
-                serde_json::json!({"mac":"9007199254741013","pc":"30"}),
+                serde_json::json!({"mac":"9007199254741053","pc":"30"}),
+                serde_json::json!({"codex":"9007199254741023","claude":"20","antigravity":"40"}),
             ),
             (
                 TokenSource::Codex,
                 None,
                 serde_json::json!({"mac":"9007199254740993","pc":"30"}),
+                serde_json::json!({"codex":"9007199254741023"}),
             ),
-            (TokenSource::Claude, None, serde_json::json!({"mac":"20"})),
-            (TokenSource::All, Some("pc"), serde_json::json!({"pc":"30"})),
+            (
+                TokenSource::All,
+                Some("mac"),
+                serde_json::json!({"mac":"9007199254741053"}),
+                serde_json::json!({"codex":"9007199254740993","claude":"20","antigravity":"40"}),
+            ),
+            (
+                TokenSource::Antigravity,
+                Some("mac"),
+                serde_json::json!({"mac":"40"}),
+                serde_json::json!({"antigravity":"40"}),
+            ),
+            (
+                TokenSource::Antigravity,
+                Some("pc"),
+                serde_json::json!({}),
+                serde_json::json!({}),
+            ),
         ] {
             let request = DashboardRequest {
                 source,
@@ -623,14 +642,34 @@ mod tests {
             assert_eq!(result.filter_options.devices.len(), 2);
             let dto = crate::dashboard::DashboardSnapshotDto::from(result);
             let json = serde_json::to_value(dto).unwrap();
-            let totals: Vec<_> = json["buckets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|bucket| &bucket["deviceTotals"])
-                .filter(|totals| !totals.as_object().unwrap().is_empty())
-                .collect();
-            assert_eq!(totals, [&expected]);
+            let mut nonempty = 0;
+            for bucket in json["buckets"].as_array().unwrap() {
+                let devices = bucket["deviceTotals"].as_object().unwrap();
+                let sources = bucket["sourceUsage"].as_object().unwrap();
+                if devices.is_empty() && sources.is_empty() {
+                    assert_eq!(bucket["usage"]["total"], "0");
+                    continue;
+                }
+                nonempty += 1;
+                assert_eq!(bucket["deviceTotals"], expected_devices);
+                let sources = serde_json::Value::Object(
+                    sources
+                        .iter()
+                        .map(|(source, usage)| (source.clone(), usage["total"].clone()))
+                        .collect(),
+                );
+                assert_eq!(sources, expected_sources);
+                let sum = devices
+                    .values()
+                    .map(|total| total.as_str().unwrap().parse::<i64>().unwrap())
+                    .sum::<i64>();
+                assert_eq!(bucket["usage"]["total"], sum.to_string());
+                assert_eq!(json["total"]["total"], sum.to_string());
+            }
+            assert_eq!(
+                nonempty,
+                usize::from(!expected_devices.as_object().unwrap().is_empty())
+            );
         }
     }
 

@@ -104,7 +104,9 @@ pub(crate) fn run_cli(
     if let Some((key, path)) = config {
         command.env(key, path);
         if key == "CODEX_HOME" {
-            command.env_remove("CODEX_ACCESS_TOKEN");
+            command
+                .env_remove("CODEX_ACCESS_TOKEN")
+                .env_remove("OPENAI_API_KEY");
         }
         if key == "CLAUDE_CONFIG_DIR" {
             for name in [

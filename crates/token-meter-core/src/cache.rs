@@ -900,30 +900,6 @@ impl TokenEventCache {
             .collect())
     }
 
-    pub fn clear_provider(&self, provider: AccountProvider, id: &str) -> Result<(), CacheError> {
-        let transaction =
-            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "DELETE FROM provider_account_status WHERE provider = ?1 AND account_id = ?2",
-            params![provider.as_str(), id],
-        )?;
-        transaction.execute(
-            "DELETE FROM provider_limit_history WHERE provider = ?1 AND account_id = ?2",
-            params![provider.as_str(), id],
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    pub fn mark_provider_due(&self, provider: AccountProvider, id: &str) -> Result<(), CacheError> {
-        if let Some(mut status) = self.provider_value::<LocalAccountStatus>(provider, id)? {
-            status.fetched_at = None;
-            self.connection.execute("UPDATE provider_account_status SET payload = ?3 WHERE provider = ?1 AND account_id = ?2",
-                params![provider.as_str(), id, serde_json::to_vec(&status)?])?;
-        }
-        Ok(())
-    }
-
     pub fn provider_value<T: serde::de::DeserializeOwned>(
         &self,
         provider: AccountProvider,
@@ -945,9 +921,20 @@ impl TokenEventCache {
         fetched_at: DateTime<Utc>,
         payload: &T,
         history: &LimitHistory,
+        reset_history: bool,
     ) -> Result<(), CacheError> {
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        if reset_history {
+            transaction.execute(
+                "DELETE FROM provider_account_status WHERE provider = ?1 AND account_id = ?2",
+                params![provider.as_str(), account_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM provider_limit_history WHERE provider = ?1 AND account_id = ?2",
+                params![provider.as_str(), account_id],
+            )?;
+        }
         transaction.execute(
             "INSERT INTO provider_account_status VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(provider, account_id) DO UPDATE SET fetched_at = excluded.fetched_at, payload = excluded.payload
@@ -984,6 +971,19 @@ impl TokenEventCache {
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub fn provider_reading(
+        &self,
+        provider: AccountProvider,
+        account_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<(Option<LocalAccountStatus>, LimitHistory), CacheError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let status = self.provider_value(provider, account_id)?;
+        let history = self.provider_history(provider, account_id, since)?;
+        transaction.commit()?;
+        Ok((status, history))
     }
 
     pub fn provider_history(
@@ -1774,6 +1774,7 @@ mod tests {
                 now,
                 &status.fetched_at,
                 &LimitHistory::from([("weekly".into(), vec![newer.clone(), older])]),
+                false,
             )
             .unwrap();
         assert_eq!(
