@@ -146,9 +146,9 @@ export function ProviderLimitsPanel({ source, revision, advancedActions, onSourc
     return () => document.removeEventListener("pointerdown", closeOutside);
   }, [menu]);
 
-  const providerAccounts = result?.accounts.filter((account) => account.provider === provider) ?? [];
-  const previousReadings = provider === "antigravity" ? providerAccounts.find((account) => account.id === "default") : undefined;
-  const accounts = providerAccounts.filter((account) => account !== previousReadings);
+  const accounts = result?.accounts.filter((account) =>
+    account.provider === provider && !(provider === "antigravity" && account.id === "default"),
+  ) ?? [];
   const selectedId = selection?.provider === provider ? selection.id : result?.activeAccounts[provider];
   const selected = accounts.find((account) => account.id === (selectedId ?? (provider === "antigravity" ? "cli" : "default"))) ?? accounts[0];
   const selectedDetail = selected && accountDetail(selected, formatDate);
@@ -360,20 +360,6 @@ export function ProviderLimitsPanel({ source, revision, advancedActions, onSourc
         <button className="tm-button" type="button" disabled={blocked || refreshing || !!refreshingAccount} onClick={() => void (live ? refreshAccount(selected) : refresh())}>Retry refresh</button>
       </div>}
     </div>
-    {previousReadings && <details className="tm-details tm-limit-history">
-      <summary><CaretRight size={12} weight="bold" aria-hidden="true" />Previous CLI readings</summary>
-      <div className="tm-details-content">
-        {previousReadings.limits?.fetchedAt && <p className="tm-account-meta">Last checked {formatDate(previousReadings.limits.fetchedAt, true)}</p>}
-        <QuotaReadings account={previousReadings} provider="antigravity" now={now} formatDate={formatDate} />
-        {Object.entries(previousReadings.history).map(([key, samples]) => {
-          const label = previousReadings.limits?.windows.find((window) => window.key === key)?.label;
-          return <details className="tm-details tm-limit-history" key={key}>
-            <summary><CaretRight size={12} weight="bold" aria-hidden="true" />{label ? `${label} 7 day limit history` : "7 day limit history"}</summary>
-            <WeeklyHistory samples={samples} now={now} />
-          </details>;
-        })}
-      </div>
-    </details>}
     {selected && selected.id !== "cli" && provider !== "claude" && (weeklyWindows.length > 0 ? weeklyWindows : provider === "codex" ? [{ key: "weekly", label: "7 days" }] : []).map((window) =>
       <details className="tm-details tm-limit-history" key={`${selected.id}:${window.key}`}>
         <summary><CaretRight size={12} weight="bold" aria-hidden="true" />{provider === "antigravity" ? `${window.label} 7 day limit history` : "7 day limit history"}</summary>
