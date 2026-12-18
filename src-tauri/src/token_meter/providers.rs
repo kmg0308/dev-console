@@ -21,7 +21,7 @@ const LOGIN_CANCELLED: &str = "Sign-in cancelled.";
 fn antigravity_cli() -> ProviderAccountProfile {
     ProviderAccountProfile {
         id: ANTIGRAVITY_CLI.into(),
-        label: "Current CLI login".into(),
+        label: "This device".into(),
         ..ProviderAccountProfile::default_for(AccountProvider::Antigravity)
     }
 }
