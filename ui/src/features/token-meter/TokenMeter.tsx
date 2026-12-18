@@ -592,6 +592,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const components = usageComponents(snapshot.total);
   const componentTotal = components.reduce((sum, item) => sum + item.value, 0n);
   const noUsage = BigInt(snapshot.total.total) === 0n && snapshot.groups.sessions.length === 0;
+  const hasHermesUsage = snapshot.sourceStatuses.some((status) => status.label === "Hermes Agent" && status.scannedFileCount > 0);
   const selectedSource = SOURCES.find((item) => item.value === source)?.label ?? "All tools";
   const geometry = chartGeometry(snapshot.buckets);
   const syncPanel = (
@@ -672,7 +673,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
               <div className="tm-x-axis" aria-hidden="true">{chartLabelIndexes(snapshot.buckets.length).map((index) => <span style={{ left: `${geometry.position(index)}%` }} key={index}>{formatDate(snapshot.buckets[index]?.start, true)}</span>)}</div>
             </div>
             {selectedBucket && visibleBucket != null && <output className="tm-chart-tooltip" aria-live="polite" style={{ left: `clamp(min(142px, 50%), ${geometry.position(visibleBucket)}%, max(50%, calc(100% - 142px)))` }}><small>{formatDate(selectedBucket.start, true)}</small><strong>{formatTokens(selectedBucket.usage.total, exact)} <em>tokens</em></strong>{selectedSegments.map((segment) => <span key={segment.id}><i className="tm-dot" style={{ backgroundColor: segment.color }} />{segment.name}<b>{formatTokens(segment.value, exact)}</b></span>)}</output>}
-            <div className="tm-chart-legend" aria-label="Chart legend">{chartSeries.map((item) => <span key={item.id}><i style={{ backgroundColor: item.color }} />{item.name}{grouping === "tool" && item.id === "codex" && <small title="Hermes usage is counted under Codex.">(includes Hermes)</small>}</span>)}</div>
+            <div className="tm-chart-legend" aria-label="Chart legend">{chartSeries.map((item) => <span key={item.id}><i style={{ backgroundColor: item.color }} />{item.name}{grouping === "tool" && item.id === "codex" && hasHermesUsage && <small title="Hermes usage is counted under Codex.">(includes Hermes)</small>}</span>)}</div>
           </>}
         </div>
       </section>

@@ -151,7 +151,7 @@ export function ProviderLimitsPanel({ source, revision, advancedActions, onSourc
   ) ?? [];
   const selectedId = selection?.provider === provider ? selection.id : result?.activeAccounts[provider];
   const selected = accounts.find((account) => account.id === (selectedId ?? (provider === "antigravity" ? "cli" : "default"))) ?? accounts[0];
-  const selectedDetail = selected && accountDetail(selected, formatDate);
+  const selectedDetail = selected && accountDetail(selected);
   const updated = selected?.limits?.fetchedAt ?? (provider === "claude" && !selected?.error ? selected?.fetchedAt : undefined);
   const windows = selected?.limits?.windows ?? [];
   const weeklyWindows = windows.filter((window) => window.durationMinutes === 10080);
@@ -297,18 +297,21 @@ export function ProviderLimitsPanel({ source, revision, advancedActions, onSourc
   const canManage = selected && selected.id !== "default" && selected.id !== "cli" && !selected.remoteDevice;
   const live = selected && !selected.remoteDevice && (provider !== "antigravity" || selected.id === "cli");
   const accountError = selected?.error ?? readError;
+  const accountLabel = selected && singleAccountLabel(selected);
+  const showAccountActions = Boolean((selected && (compare || accountLabel)) || canManage || canAdd);
+  const showControls = source === "all" || showAccountActions;
 
   return <section className="tm-limits-section" aria-labelledby="tm-limits-title">
     <div className="tm-card tm-limits">
       <header>
         <Gauge size={16} weight="bold" aria-hidden="true" />
         <h3 id="tm-limits-title">{name} {provider === "claude" ? "activity" : "limits"}</h3>
-        <span role="status">{pendingAccount ? "Refreshing account…" : updated ? `${live && !selected.error ? "Updated" : "Last checked"} ${time.format(new Date(updated))}` : refreshing ? "Updating…" : ""}</span>
+        <span role="status">{pendingAccount ? "Refreshing…" : updated ? `${live && !selected.error ? "Updated" : "Last checked"} ${time.format(new Date(updated))}` : refreshing ? "Updating…" : ""}</span>
       </header>
-      <div className="tm-account-controls">
+      {showControls && <div className="tm-account-controls">
         {source === "all" && <div className="tm-account-tabs" role="group" aria-label="Limit provider">{providers.map(([id, label]) =>
           <button key={id} type="button" className={id === provider ? "selected" : ""} aria-pressed={id === provider} onClick={() => { setTab(id); closeMenu(false); setError(undefined); setNotice(undefined); }}>{label}</button>)}</div>}
-        <div ref={accountActions} className="tm-account-actions" onKeyDown={(event) => {
+        {showAccountActions && <div ref={accountActions} className="tm-account-actions" onKeyDown={(event) => {
           if (event.key === "Escape" && menu) {
             event.preventDefault();
             closeMenu();
@@ -318,12 +321,12 @@ export function ProviderLimitsPanel({ source, revision, advancedActions, onSourc
         }}>
           {selected && (compare
             ? <button className="tm-button tm-account-picker" type="button" aria-label={`Switch account: ${accountName(selected)}`} aria-expanded={menu === "accounts"} aria-controls="tm-account-choices" aria-disabled={blocked} onClick={(event) => toggleMenu("accounts", event.currentTarget)}><span>{accountName(selected)}</span><CaretDown weight="bold" /></button>
-            : <span className="tm-account-name">{accountName(selected)}</span>)}
+            : accountLabel && <span className="tm-account-name">{accountLabel}</span>)}
           {compare && menu === "accounts" && <div id="tm-account-choices" className="tm-account-popover tm-account-list" role="group" aria-label={`${name} accounts`}>
             <div className="tm-account-columns" aria-hidden="true"><span>Account</span><span>{provider === "claude" ? "5h tokens" : "5h left"}</span><span>{provider === "claude" ? "7d tokens" : "7d left"}</span></div>
             {accounts.map((account) => {
               const current = account.id === selected?.id;
-              const detail = accountDetail(account, formatDate);
+              const detail = accountDetail(account, true);
               return <button key={account.id} type="button" className="tm-account-columns tm-account-row" aria-current={current ? "true" : undefined} aria-disabled={blocked} onClick={() => void selectAccount(account)}>
                 <span className="tm-account-row-name"><Check aria-hidden="true" weight="bold" style={{ visibility: current ? "visible" : "hidden" }} /><span><strong>{accountName(account)}</strong>{detail && <small>{detail}</small>}</span></span>
                 <span><span className="tm-sr-only">5 hours </span>{accountReading(account, 300, formatTokens)}</span>
@@ -334,11 +337,11 @@ export function ProviderLimitsPanel({ source, revision, advancedActions, onSourc
           {canManage && <button className="tm-icon-button" type="button" aria-label={`Options for ${accountName(selected)}`} aria-expanded={menu === "manage"} aria-controls="tm-account-options" disabled={blocked || !!refreshingAccount} onClick={(event) => toggleMenu("manage", event.currentTarget)}><DotsThree weight="bold" /></button>}
           {canManage && menu === "manage" && <div id="tm-account-options" className="tm-account-popover tm-account-options">
             {selected.managed && canAdd && <button type="button" className="tm-button" onClick={() => void signIn(selected)}>Sign in again</button>}
-            <button type="button" className="tm-button" onClick={() => void removeAccount(selected)}>Remove from TokenMeter</button>
+            <button type="button" className="tm-button" onClick={() => void removeAccount(selected)}>Remove account</button>
           </div>}
           {canAdd && <button type="button" className="tm-button" disabled={!result || blocked || !!refreshingAccount} onClick={() => void signIn()}><Plus weight="bold" />Add account</button>}
-        </div>
-      </div>
+        </div>}
+      </div>}
       {advancedActions && createPortal(<>
         {folderFeedback && <p className={folderFeedback.error ? "tm-error" : undefined} role={folderFeedback.error ? "alert" : "status"}>{folderFeedback.text}</p>}
         <button type="button" className="tm-button" disabled={blocked || !!refreshingAccount} onClick={() => void connectFolder("codex")}><Folder weight="bold" />Connect existing Codex folder</button>
@@ -351,7 +354,7 @@ export function ProviderLimitsPanel({ source, revision, advancedActions, onSourc
       {notice && <p className="tm-account-meta" role="status">{notice}</p>}
       {selectedDetail && <p className="tm-account-meta">{selectedDetail}</p>}
       {provider === "claude" && selected ? <div className="tm-limit-grid">
-        <div><p className="tm-label">Authentication</p><strong>{selected.error ? "Status unavailable" : selected.claude ? selected.claude.loggedIn ? "Signed in" : "Signed out" : "Checking status…"}</strong><small title={selected.claude?.configDirectory ?? selected.dataDir}>{selected.claude?.configDirectory ?? selected.dataDir}</small>{selected.claude?.loginExpiresAt && <small>Expires {formatDate(selected.claude.loginExpiresAt, true)}</small>}</div>
+        <div><p className="tm-label">Status</p><strong>{selected.error ? "Unavailable" : selected.claude ? selected.claude.loggedIn ? "Signed in" : "Signed out" : "Checking…"}</strong>{selected.claude?.loginExpiresAt && <small>Expires {formatDate(selected.claude.loginExpiresAt, true)}</small>}</div>
         <div><p className="tm-label">5 hour activity</p><strong>{formatTokens(selected.activity?.fiveHour ?? "0")} tokens</strong></div>
         <div><p className="tm-label">7 day activity</p><strong>{formatTokens(selected.activity?.weekly ?? "0")} tokens</strong></div>
       </div> : provider !== "claude" && <QuotaReadings account={selected} provider={provider} pending={pendingAccount} now={now} formatDate={formatDate} />}
@@ -399,11 +402,11 @@ function QuotaReadings({ account, provider, pending, now, formatDate }: {
           </div>;
         })}
         {entries.length === 0 && <div className="tm-unavailable"><small>{pending ? "Checking limits…" : "Limit readings are unavailable."}</small></div>}
-        {provider === "codex" && <div><p className="tm-label">Reset credits</p>{credits ? <>
+        {provider === "codex" && credits && credits.availableCount > 0 && <div><p className="tm-label">Reset credits</p>
           <strong>{credits.availableCount} available</strong>
-          <small>{credits.expirations.slice(0, credits.availableCount).map((value, index) =>
-            <span key={`${value}-${index}`}>Expires {formatDate(value, true)}</span>)}</small>
-        </> : <small>Unavailable</small>}</div>}
+          {credits.expirations.length > 0 && <small>{credits.expirations.slice(0, credits.availableCount).map((value, index) =>
+            <span key={`${value}-${index}`}>Expires {formatDate(value, true)}</span>)}</small>}
+        </div>}
       </div>
     </div>
   ));
@@ -411,21 +414,23 @@ function QuotaReadings({ account, provider, pending, now, formatDate }: {
 
 function accountName(account: ProviderAccount) {
   if (account.email) return account.email;
-  if (account.id === "default" && account.label === "Default") {
-    return "System default";
-  }
+  if (account.id === "cli") return "This device";
+  if (account.id === "default" && account.label === "Default") return "Default";
   return account.label;
 }
 
-function accountDetail(account: ProviderAccount, formatDate: (value?: Timestamp, short?: boolean) => string) {
-  const details = [account.workspaceName, account.planType];
-  if (account.remoteDevice) details.push(`From ${account.remoteDevice}`);
-  else if (account.id === "default" && account.provider !== "antigravity" && accountName(account) !== "System default") details.push("System default");
-  if (account.remoteDevice || (account.provider === "antigravity" && account.id !== "cli") || account.error) {
-    if (account.limits?.fetchedAt) details.push(`Last checked ${formatDate(account.limits.fetchedAt, true)}`);
+function singleAccountLabel(account: ProviderAccount) {
+  if (account.email) return account.email;
+  if (account.id === "cli" || (account.id === "default" && account.label === "Default")) return undefined;
+  return account.label;
+}
+
+function accountDetail(account: ProviderAccount, includeStatus = false) {
+  const details = [account.workspaceName, account.remoteDevice ? `From ${account.remoteDevice}` : undefined];
+  if (includeStatus) {
+    if (account.error) details.push("Refresh failed");
+    else if (account.claude && !account.claude.loggedIn) details.push("Signed out");
   }
-  if (account.error) details.push("Refresh failed");
-  else if (account.claude && !account.claude.loggedIn) details.push("Signed out");
   return details.filter(Boolean).join(" / ");
 }
 
