@@ -1,6 +1,7 @@
-import { CaretRight, Check, DotsThree, Gauge, Plus } from "@phosphor-icons/react";
+import { CaretDown, CaretRight, Check, DotsThree, Folder, Gauge, Plus } from "@phosphor-icons/react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { pickDirectory } from "../../folder-dialog";
 import { WeeklyHistory } from "./WeeklyHistory";
 import { remainingLimitPercent, type WeeklyHistorySample } from "./limitHistory";
@@ -58,9 +59,10 @@ function resetCountdown(reset: string, now: number) {
   return `${minutes}m`;
 }
 
-export function ProviderLimitsPanel({ source, revision, onSourcesChanged, formatTokens, formatDate }: {
+export function ProviderLimitsPanel({ source, revision, advancedActions, onSourcesChanged, formatTokens, formatDate }: {
   source: "all" | Provider;
   revision: number;
+  advancedActions: HTMLDivElement | null;
   onSourcesChanged: () => void;
   formatTokens: (value: string) => string;
   formatDate: (value?: Timestamp, short?: boolean) => string;
@@ -74,7 +76,9 @@ export function ProviderLimitsPanel({ source, revision, onSourcesChanged, format
   const [readError, setReadError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [selection, setSelection] = useState<{ provider: Provider; id: string }>();
-  const [menu, setMenu] = useState<string>();
+  const [menu, setMenu] = useState<"accounts" | "manage">();
+  const [folderFeedback, setFolderFeedback] = useState<{ text: string; error?: boolean }>();
+  const accountActions = useRef<HTMLDivElement>(null);
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
   const [login, setLogin] = useState<{ attemptId: string; phase: string }>();
@@ -133,13 +137,24 @@ export function ProviderLimitsPanel({ source, revision, onSourcesChanged, format
     };
   }, [load, refresh]);
 
-  const accounts = result?.accounts.filter((account) => account.provider === provider) ?? [];
+  useEffect(() => {
+    if (!menu) return;
+    function closeOutside(event: PointerEvent) {
+      if (event.target instanceof Node && !accountActions.current?.contains(event.target)) setMenu(undefined);
+    }
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [menu]);
+
+  const providerAccounts = result?.accounts.filter((account) => account.provider === provider) ?? [];
+  const previousReadings = provider === "antigravity" ? providerAccounts.find((account) => account.id === "default") : undefined;
+  const accounts = providerAccounts.filter((account) => account !== previousReadings);
   const selectedId = selection?.provider === provider ? selection.id : result?.activeAccounts[provider];
   const selected = accounts.find((account) => account.id === (selectedId ?? (provider === "antigravity" ? "cli" : "default"))) ?? accounts[0];
+  const selectedDetail = selected && accountDetail(selected, formatDate);
   const updated = selected?.limits?.fetchedAt ?? (provider === "claude" && !selected?.error ? selected?.fetchedAt : undefined);
   const windows = selected?.limits?.windows ?? [];
   const weeklyWindows = windows.filter((window) => window.durationMinutes === 10080);
-  const credits = selected?.limits?.resetCredits;
   const blocked = busy || !!login;
   const pendingAccount = selected && refreshingAccount === `${selected.provider}:${selected.id}`;
 
@@ -149,8 +164,9 @@ export function ProviderLimitsPanel({ source, revision, onSourcesChanged, format
   }
 
   async function selectAccount(account: ProviderAccount) {
-    if (account.id === selected?.id || blocked) return;
-    closeMenu(false);
+    if (blocked) return;
+    closeMenu();
+    if (account.id === selected?.id) return;
     setSelection({ provider: account.provider, id: account.id });
     setBusy(true);
     setError(undefined);
@@ -204,9 +220,9 @@ export function ProviderLimitsPanel({ source, revision, onSourcesChanged, format
         activeAccounts: { ...previous.activeAccounts, [account.provider]: account.id },
       };
     });
-    setNotice(result?.accounts.some((item) => item.provider === account.provider && item.id === account.id)
-      ? "Account already connected." : "Account added.");
     onSourcesChanged();
+    return result?.accounts.some((item) => item.provider === account.provider && item.id === account.id)
+      ? "Account already connected." : "Account added.";
   }
 
   async function signIn(account?: ProviderAccount) {
@@ -220,7 +236,7 @@ export function ProviderLimitsPanel({ source, revision, onSourcesChanged, format
     try {
       const signedIn = await invoke<ProviderAccount>("token_meter_login_account", { provider, accountId: account?.id, attemptId, progress });
       if (account) setNotice("Signed in.");
-      else showAdded(signedIn);
+      else setNotice(showAdded(signedIn));
       setLogin(undefined);
       await refreshAccount(signedIn);
     } catch (reason) {
@@ -232,20 +248,18 @@ export function ProviderLimitsPanel({ source, revision, onSourcesChanged, format
     }
   }
 
-  async function connectFolder() {
-    closeMenu();
+  async function connectFolder(provider: "codex" | "claude") {
     setBusy(true);
-    setError(undefined);
-    setNotice(undefined);
+    setFolderFeedback(undefined);
     try {
       const dataDir = await pickDirectory();
       if (dataDir) {
         const account = await invoke<ProviderAccount>("token_meter_connect_account", { provider, dataDir });
-        showAdded(account);
+        setFolderFeedback({ text: showAdded(account) });
         await refreshAccount(account);
       }
     } catch (reason) {
-      setError(message(reason));
+      setFolderFeedback({ text: message(reason), error: true });
     } finally {
       setBusy(false);
     }
@@ -272,24 +286,20 @@ export function ProviderLimitsPanel({ source, revision, onSourcesChanged, format
     }
   }
 
-  function menuButton(id: string, label: string) {
-    return <button className="tm-icon-button" type="button" aria-label={label} aria-expanded={menu === id} disabled={blocked || !!refreshingAccount} onClick={(event) => {
-      menuTrigger.current = event.currentTarget;
-      setMenu(menu === id ? undefined : id);
-    }}><DotsThree weight="bold" /></button>;
+  function toggleMenu(name: "accounts" | "manage", button: HTMLButtonElement) {
+    if (blocked) return;
+    menuTrigger.current = button;
+    setMenu(menu === name ? undefined : name);
   }
 
   const canAdd = provider !== "antigravity";
   const compare = accounts.length > 1;
+  const canManage = selected && selected.id !== "default" && selected.id !== "cli" && !selected.remoteDevice;
   const live = selected && !selected.remoteDevice && (provider !== "antigravity" || selected.id === "cli");
   const accountError = selected?.error ?? readError;
 
   return <section className="tm-limits-section" aria-labelledby="tm-limits-title">
-    <div className="tm-card tm-limits" onKeyDown={(event) => {
-      if (event.key === "Escape" && menu) closeMenu();
-    }} onBlur={(event) => {
-      if (menu && !event.currentTarget.contains(event.relatedTarget)) closeMenu(false);
-    }}>
+    <div className="tm-card tm-limits">
       <header>
         <Gauge size={16} weight="bold" aria-hidden="true" />
         <h3 id="tm-limits-title">{name} {provider === "claude" ? "activity" : "limits"}</h3>
@@ -298,68 +308,72 @@ export function ProviderLimitsPanel({ source, revision, onSourcesChanged, format
       <div className="tm-account-controls">
         {source === "all" && <div className="tm-account-tabs" role="group" aria-label="Limit provider">{providers.map(([id, label]) =>
           <button key={id} type="button" className={id === provider ? "selected" : ""} aria-pressed={id === provider} onClick={() => { setTab(id); closeMenu(false); setError(undefined); setNotice(undefined); }}>{label}</button>)}</div>}
-        {canAdd && <div className="tm-account-add tm-actions">
-          <button type="button" className="tm-button" disabled={!result || blocked || !!refreshingAccount} onClick={() => void signIn()}><Plus weight="bold" />Add account</button>
-          {menuButton("add", "Account connection options")}
-        </div>}
+        <div ref={accountActions} className="tm-account-actions" onKeyDown={(event) => {
+          if (event.key === "Escape" && menu) {
+            event.preventDefault();
+            closeMenu();
+          }
+        }} onBlur={(event) => {
+          if (menu && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) closeMenu(false);
+        }}>
+          {selected && (compare
+            ? <button className="tm-button tm-account-picker" type="button" aria-label={`Switch account: ${accountName(selected)}`} aria-expanded={menu === "accounts"} aria-controls="tm-account-choices" aria-disabled={blocked} onClick={(event) => toggleMenu("accounts", event.currentTarget)}><span>{accountName(selected)}</span><CaretDown weight="bold" /></button>
+            : <span className="tm-account-name">{accountName(selected)}</span>)}
+          {compare && menu === "accounts" && <div id="tm-account-choices" className="tm-account-popover tm-account-list" role="group" aria-label={`${name} accounts`}>
+            <div className="tm-account-columns" aria-hidden="true"><span>Account</span><span>{provider === "claude" ? "5h tokens" : "5h left"}</span><span>{provider === "claude" ? "7d tokens" : "7d left"}</span></div>
+            {accounts.map((account) => {
+              const current = account.id === selected?.id;
+              const detail = accountDetail(account, formatDate);
+              return <button key={account.id} type="button" className="tm-account-columns tm-account-row" aria-current={current ? "true" : undefined} aria-disabled={blocked} onClick={() => void selectAccount(account)}>
+                <span className="tm-account-row-name"><Check aria-hidden="true" weight="bold" style={{ visibility: current ? "visible" : "hidden" }} /><span><strong>{accountName(account)}</strong>{detail && <small>{detail}</small>}</span></span>
+                <span><span className="tm-sr-only">5 hours </span>{accountReading(account, 300, formatTokens)}</span>
+                <span><span className="tm-sr-only">7 days </span>{accountReading(account, 10080, formatTokens)}</span>
+              </button>;
+            })}
+          </div>}
+          {canManage && <button className="tm-icon-button" type="button" aria-label={`Options for ${accountName(selected)}`} aria-expanded={menu === "manage"} aria-controls="tm-account-options" disabled={blocked || !!refreshingAccount} onClick={(event) => toggleMenu("manage", event.currentTarget)}><DotsThree weight="bold" /></button>}
+          {canManage && menu === "manage" && <div id="tm-account-options" className="tm-account-popover tm-account-options">
+            {selected.managed && canAdd && <button type="button" className="tm-button" onClick={() => void signIn(selected)}>Sign in again</button>}
+            <button type="button" className="tm-button" onClick={() => void removeAccount(selected)}>Remove from TokenMeter</button>
+          </div>}
+          {canAdd && <button type="button" className="tm-button" disabled={!result || blocked || !!refreshingAccount} onClick={() => void signIn()}><Plus weight="bold" />Add account</button>}
+        </div>
       </div>
-      {canAdd && menu === "add" && <div className="tm-actions tm-account-add-options"><button type="button" className="tm-button" onClick={() => void connectFolder()}>Connect existing folder</button></div>}
+      {advancedActions && createPortal(<>
+        {folderFeedback && <p className={folderFeedback.error ? "tm-error" : undefined} role={folderFeedback.error ? "alert" : "status"}>{folderFeedback.text}</p>}
+        <button type="button" className="tm-button" disabled={blocked || !!refreshingAccount} onClick={() => void connectFolder("codex")}><Folder weight="bold" />Connect existing Codex folder</button>
+        <button type="button" className="tm-button" disabled={blocked || !!refreshingAccount} onClick={() => void connectFolder("claude")}><Folder weight="bold" />Connect existing Claude Code folder</button>
+      </>, advancedActions)}
       {login && <div className="tm-account-meta tm-actions">
         <span role="status">{login.phase === "start" ? "Opening sign-in…" : login.phase === "browser" ? "Complete sign-in in your browser, then return here." : "Checking the account…"}</span>
         {login.phase !== "start" && <button type="button" className="tm-button" onClick={() => void invoke("token_meter_cancel_account_login", { attemptId: login.attemptId }).catch((reason) => setError(message(reason)))}>Cancel sign-in</button>}
       </div>}
       {notice && <p className="tm-account-meta" role="status">{notice}</p>}
-      {compare && <div className="tm-account-list" role="group" aria-label={`${name} accounts`}>
-        <div className="tm-account-columns" aria-hidden="true"><span>Account</span><span>{provider === "claude" ? "5h tokens" : "5h left"}</span><span>{provider === "claude" ? "7d tokens" : "7d left"}</span></div>
-        {accounts.map((account) => {
-          const name = accountName(account);
-          const short = accountReading(account, 300, formatTokens);
-          const weekly = accountReading(account, 10080, formatTokens);
-          const current = account.id === selected?.id;
-          const detail = accountDetail(account, formatDate);
-          const editable = account.id !== "default" && account.id !== "cli" && !account.remoteDevice;
-          return <div key={account.id} className="tm-account-entry">
-            <button type="button" className="tm-account-columns tm-account-row" aria-current={current ? "true" : undefined} aria-disabled={blocked} onClick={() => void selectAccount(account)}>
-              <span className="tm-account-row-name"><Check aria-hidden="true" weight="bold" style={{ visibility: current ? "visible" : "hidden" }} /><span><strong>{name}</strong>{detail && <small>{detail}</small>}</span></span>
-              <span><span className="tm-sr-only">5 hours </span>{short}</span>
-              <span><span className="tm-sr-only">7 days </span>{weekly}</span>
-            </button>
-            {editable && <div className="tm-account-entry-actions">{menuButton(account.id, `Options for ${name}`)}</div>}
-            {editable && menu === account.id && <div className="tm-actions tm-account-entry-menu">
-              {account.managed && canAdd && <button type="button" className="tm-button" onClick={() => void signIn(account)}>Sign in again</button>}
-              <button type="button" className="tm-button" onClick={() => void removeAccount(account)}>Remove from TokenMeter</button>
-            </div>}
-          </div>;
-        })}
-      </div>}
-      {selected && !compare && <p className="tm-account-meta">{[accountName(selected), accountDetail(selected, formatDate)].filter(Boolean).join(" / ")}</p>}
+      {selectedDetail && <p className="tm-account-meta">{selectedDetail}</p>}
       {provider === "claude" && selected ? <div className="tm-limit-grid">
         <div><p className="tm-label">Authentication</p><strong>{selected.error ? "Status unavailable" : selected.claude ? selected.claude.loggedIn ? "Signed in" : "Signed out" : "Checking status…"}</strong><small title={selected.claude?.configDirectory ?? selected.dataDir}>{selected.claude?.configDirectory ?? selected.dataDir}</small>{selected.claude?.loginExpiresAt && <small>Expires {formatDate(selected.claude.loginExpiresAt, true)}</small>}</div>
         <div><p className="tm-label">5 hour activity</p><strong>{formatTokens(selected.activity?.fiveHour ?? "0")} tokens</strong></div>
         <div><p className="tm-label">7 day activity</p><strong>{formatTokens(selected.activity?.weekly ?? "0")} tokens</strong></div>
-      </div> : provider !== "claude" && <div className={`tm-limit-grid${provider === "antigravity" ? " tm-antigravity-limits" : ""}`}>
-        {windows.map((window) => {
-          const remaining = remainingLimitPercent(window.usedPercent);
-          const period = window.durationMinutes === 300 ? "5 hours" : "7 days";
-          const label = provider === "codex" ? window.label : `${window.label} / ${period}`;
-          return <div key={window.key}>
-            <p className="tm-label">{label}</p><div className="tm-limit-value"><strong>{remaining}% left</strong></div>
-            <progress className={remaining <= 10 ? "warning" : remaining <= 30 ? "violet" : ""} aria-label={`${label} remaining`} max="100" value={remaining} />
-            {window.resetsAt && <small>{formatDate(window.resetsAt, true)}<br />Resets in {resetCountdown(window.resetsAt, now)}</small>}
-          </div>;
-        })}
-        {windows.length === 0 && <div className="tm-unavailable"><small>{pendingAccount ? "Checking limits…" : "Limit readings are unavailable."}</small></div>}
-        {provider === "codex" && <div><p className="tm-label">Reset credits</p>{credits ? <>
-          <strong>{credits.availableCount} available</strong>
-          <small>{credits.expirations.slice(0, credits.availableCount).map((value, index) =>
-            <span key={`${value}-${index}`}>Expires {formatDate(value, true)}</span>)}</small>
-        </> : <small>Unavailable</small>}</div>}
-      </div>}
+      </div> : provider !== "claude" && <QuotaReadings account={selected} provider={provider} pending={pendingAccount} now={now} formatDate={formatDate} />}
       {error && <p className="tm-account-error" role="alert">{error}</p>}
       {accountError && <div className="tm-account-error tm-actions"><span role="status">{accountError}</span>
         <button className="tm-button" type="button" disabled={blocked || refreshing || !!refreshingAccount} onClick={() => void (live ? refreshAccount(selected) : refresh())}>Retry refresh</button>
       </div>}
     </div>
+    {previousReadings && <details className="tm-details tm-limit-history">
+      <summary><CaretRight size={12} weight="bold" aria-hidden="true" />Previous CLI readings</summary>
+      <div className="tm-details-content">
+        {previousReadings.limits?.fetchedAt && <p className="tm-account-meta">Last checked {formatDate(previousReadings.limits.fetchedAt, true)}</p>}
+        <QuotaReadings account={previousReadings} provider="antigravity" now={now} formatDate={formatDate} />
+        {Object.entries(previousReadings.history).map(([key, samples]) => {
+          const label = previousReadings.limits?.windows.find((window) => window.key === key)?.label;
+          return <details className="tm-details tm-limit-history" key={key}>
+            <summary><CaretRight size={12} weight="bold" aria-hidden="true" />{label ? `${label} 7 day limit history` : "7 day limit history"}</summary>
+            <WeeklyHistory samples={samples} now={now} />
+          </details>;
+        })}
+      </div>
+    </details>}
     {selected && selected.id !== "cli" && provider !== "claude" && (weeklyWindows.length > 0 ? weeklyWindows : provider === "codex" ? [{ key: "weekly", label: "7 days" }] : []).map((window) =>
       <details className="tm-details tm-limit-history" key={`${selected.id}:${window.key}`}>
         <summary><CaretRight size={12} weight="bold" aria-hidden="true" />{provider === "antigravity" ? `${window.label} 7 day limit history` : "7 day limit history"}</summary>
@@ -368,10 +382,51 @@ export function ProviderLimitsPanel({ source, revision, onSourcesChanged, format
   </section>;
 }
 
+function QuotaReadings({ account, provider, pending, now, formatDate }: {
+  account?: ProviderAccount;
+  provider: "codex" | "antigravity";
+  pending?: boolean;
+  now: number;
+  formatDate: (value?: Timestamp, short?: boolean) => string;
+}) {
+  const windows = account?.limits?.windows ?? [];
+  const credits = account?.limits?.resetCredits;
+  const groups = new Map<string, LimitWindow[]>();
+  for (const window of windows) {
+    const group = provider === "antigravity" ? window.label : "";
+    const entries = groups.get(group);
+    if (entries) entries.push(window);
+    else groups.set(group, [window]);
+  }
+  if (groups.size === 0) groups.set("", []);
+  return Array.from(groups, ([group, entries]) => (
+    <div className="tm-quota-group" key={group}>
+      {group && <h4>{group}</h4>}
+      <div className="tm-limit-grid">
+        {entries.sort((a, b) => a.durationMinutes - b.durationMinutes).map((window) => {
+          const remaining = remainingLimitPercent(window.usedPercent);
+          const label = group ? (window.durationMinutes === 300 ? "5 hours" : "7 days") : window.label;
+          return <div key={window.key}>
+            <p className="tm-label">{label}</p><div className="tm-limit-value"><strong>{remaining}% left</strong></div>
+            <progress className={remaining <= 10 ? "warning" : remaining <= 30 ? "violet" : ""} aria-label={`${group ? `${group}, ` : ""}${label} remaining`} max="100" value={remaining} />
+            {window.resetsAt && <small>{formatDate(window.resetsAt, true)}<br />Resets in {resetCountdown(window.resetsAt, now)}</small>}
+          </div>;
+        })}
+        {entries.length === 0 && <div className="tm-unavailable"><small>{pending ? "Checking limits…" : "Limit readings are unavailable."}</small></div>}
+        {provider === "codex" && <div><p className="tm-label">Reset credits</p>{credits ? <>
+          <strong>{credits.availableCount} available</strong>
+          <small>{credits.expirations.slice(0, credits.availableCount).map((value, index) =>
+            <span key={`${value}-${index}`}>Expires {formatDate(value, true)}</span>)}</small>
+        </> : <small>Unavailable</small>}</div>}
+      </div>
+    </div>
+  ));
+}
+
 function accountName(account: ProviderAccount) {
   if (account.email) return account.email;
   if (account.id === "default" && account.label === "Default") {
-    return account.provider === "antigravity" ? "Previous CLI readings" : "System default";
+    return "System default";
   }
   return account.label;
 }
