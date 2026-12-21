@@ -355,8 +355,8 @@ export function ProviderLimitsPanel({ source, revision, advancedActions, onSourc
       {selectedDetail && <p className="tm-account-meta">{selectedDetail}</p>}
       {provider === "claude" && selected ? <div className="tm-limit-grid">
         <div><p className="tm-label">Status</p><strong>{selected.error ? "Unavailable" : selected.claude ? selected.claude.loggedIn ? "Signed in" : "Signed out" : "Checking…"}</strong>{selected.claude?.loginExpiresAt && <small>Expires {formatDate(selected.claude.loginExpiresAt, true)}</small>}</div>
-        <div><p className="tm-label">5 hour activity</p><strong>{formatTokens(selected.activity?.fiveHour ?? "0")} tokens</strong></div>
-        <div><p className="tm-label">7 day activity</p><strong>{formatTokens(selected.activity?.weekly ?? "0")} tokens</strong></div>
+        <div><p className="tm-label">5 hour activity</p><strong>{selected.activity ? `${formatTokens(selected.activity.fiveHour)} tokens` : "—"}</strong></div>
+        <div><p className="tm-label">7 day activity</p><strong>{selected.activity ? `${formatTokens(selected.activity.weekly)} tokens` : "—"}</strong></div>
       </div> : provider !== "claude" && <QuotaReadings account={selected} provider={provider} pending={pendingAccount} now={now} formatDate={formatDate} />}
       {error && <p className="tm-account-error" role="alert">{error}</p>}
       {accountError && <div className="tm-account-error tm-actions"><span role="status">{accountError}</span>

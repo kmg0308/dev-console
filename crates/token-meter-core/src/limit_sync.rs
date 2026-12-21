@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::{CodexAccountIdentity, CodexAccountUsage, CodexResetCreditSummary},
-    cache::TokenEventCache,
+    cache::AccountCache,
     claude_account::ClaudeAccountStatus,
     settings::AccountProvider,
     sync::{
@@ -131,7 +131,7 @@ impl DeviceLimits {
         folder: &Path,
         local_id: &str,
         now: DateTime<Utc>,
-        cache: Option<&TokenEventCache>,
+        cache: Option<&AccountCache>,
     ) -> Vec<Self> {
         let paths = verified_direct_paths(&folder.join("limits"), "limits", "json", || Ok(()))
             .unwrap_or_default();
@@ -147,7 +147,7 @@ impl DeviceLimits {
         path: &Path,
         local_id: &str,
         now: DateTime<Utc>,
-        cache: Option<&TokenEventCache>,
+        cache: Option<&AccountCache>,
     ) -> Option<Self> {
         let stamp = limit_file_stamp(path).ok()?;
         let since = now - Duration::days(7);
