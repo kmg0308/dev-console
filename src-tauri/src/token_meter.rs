@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager, Runtime, State};
 use token_meter_core::{
     account::WeeklyUsageSample,
     account_service::fetch_codex_profile,
-    cache::{OriginKind, TokenEventCache},
+    cache::{AccountCache, CacheError, OriginKind, TokenEventCache},
     cleanup::{CodexSessionCleanupPlan, CodexSessionEvidence, plan_codex_session_cleanup},
     cleanup_archive::{cleanup_source_snapshot, create_cleanup_archive, remove_cleanup_sources},
     dashboard::{
@@ -396,6 +396,14 @@ impl TokenMeterState {
         self.data_dir.join("TokenMeter.sqlite")
     }
 
+    fn account_cache_path(&self) -> PathBuf {
+        self.data_dir.join("TokenMeterAccounts.sqlite")
+    }
+
+    fn account_cache(&self) -> Result<AccountCache, CacheError> {
+        AccountCache::open_or_create(&self.account_cache_path(), &self.cache_path())
+    }
+
     fn load_settings(&self) -> Result<TokenMeterSettings, String> {
         self.with_settings(|settings| Ok(settings.clone()))
     }
@@ -552,7 +560,7 @@ impl TokenMeterState {
             &is_cancelled,
         )?;
         if synchronize_sync {
-            self.sync_limits(settings, &cache);
+            self.sync_limits(settings);
         }
         let changed_days = usage_index::dirty_days(&cache).map_err(string_error)?;
         if let Some(scan_start) = scan_start {
@@ -668,7 +676,8 @@ impl TokenMeterState {
             return Ok(());
         }
         let settings = self.load_settings()?;
-        let cached = TokenEventCache::open_or_create(&self.cache_path())
+        let cached = self
+            .account_cache()
             .ok()
             .and_then(|cache| cache.last_account_usage().ok().flatten());
         let now = Utc::now();
@@ -697,12 +706,7 @@ impl TokenMeterState {
                 let delay = previous_retry.saturating_mul(2).clamp(120, 960);
                 let _ = fs::write(retry_path, delay.to_string());
             }
-            update_account_if_current(
-                &self.dashboard_data,
-                generation,
-                account,
-                &self.cache_path(),
-            );
+            update_account_if_current(self, generation, account);
         }
         Ok(())
     }
@@ -715,7 +719,7 @@ impl TokenMeterState {
         let account = data.account.clone();
         let mut history_error = data.history_error.clone();
         drop(data);
-        let cache = TokenEventCache::open_or_create(&self.cache_path());
+        let cache = self.account_cache();
         let codex_account = if matches!(account, DashboardAccountState::Updating(None))
             && self.source_isolation_root.is_none()
             && let Some(usage) = cache
@@ -1236,12 +1240,11 @@ impl TokenMeterState {
 }
 
 fn update_account_if_current(
-    dashboard_data: &Mutex<DashboardData>,
+    state: &TokenMeterState,
     generation: u64,
     account: DashboardAccountState,
-    cache_path: &Path,
 ) -> bool {
-    let Ok(mut data) = dashboard_data.lock() else {
+    let Ok(mut data) = state.dashboard_data.lock() else {
         return false;
     };
     if data.account_generation != generation {
@@ -1249,7 +1252,8 @@ fn update_account_if_current(
     }
     data.account_query_in_flight = false;
     if let DashboardAccountState::Available(usage) = &account {
-        data.history_error = TokenEventCache::open_or_create(cache_path)
+        data.history_error = state
+            .account_cache()
             .and_then(|cache| cache.record_account_usage(usage))
             .err()
             .map(|_| "Could not save usage history.".to_owned());
@@ -1985,20 +1989,18 @@ printf '%s
         state.dashboard_data.lock().unwrap().account_generation = 2;
 
         assert!(!update_account_if_current(
-            &state.dashboard_data,
+            &state,
             1,
             DashboardAccountState::Unavailable("stale".into()),
-            &state.cache_path(),
         ));
         assert!(matches!(
             &state.dashboard_data.lock().unwrap().account,
             DashboardAccountState::Updating(None)
         ));
         assert!(update_account_if_current(
-            &state.dashboard_data,
+            &state,
             2,
             DashboardAccountState::Unavailable("current".into()),
-            &state.cache_path(),
         ));
     }
 
@@ -2035,10 +2037,9 @@ printf '%s
             assert!(data.account_query_in_flight);
         }
         assert!(update_account_if_current(
-            &state.dashboard_data,
+            &state,
             generation,
             DashboardAccountState::Available(weekly_account(42)),
-            &state.cache_path(),
         ));
         assert!(!state.dashboard_data.lock().unwrap().account_query_in_flight);
         assert_eq!(state.account_snapshot().unwrap().weekly_history.len(), 1);
@@ -2055,19 +2056,17 @@ printf '%s
         let generation = state.begin_account_refresh().unwrap().unwrap();
         assert!(generation > stale_generation);
         assert!(!update_account_if_current(
-            &state.dashboard_data,
+            &state,
             stale_generation,
             DashboardAccountState::Available(weekly_account(10)),
-            &state.cache_path(),
         ));
-        assert!(!state.cache_path().exists());
+        assert!(!state.account_cache_path().exists());
         assert!(state.dashboard_data.lock().unwrap().account_query_in_flight);
         assert!(state.begin_account_refresh().unwrap().is_none());
         assert!(update_account_if_current(
-            &state.dashboard_data,
+            &state,
             generation,
             DashboardAccountState::Unavailable("fixture failure".into()),
-            &state.cache_path(),
         ));
         assert!(!state.dashboard_data.lock().unwrap().account_query_in_flight);
         assert!(state.begin_account_refresh().unwrap().is_some());
@@ -2078,7 +2077,8 @@ printf '%s
         let directory = tempfile::tempdir().unwrap();
         let state = state(directory.path());
         let usage = weekly_account(42);
-        TokenEventCache::open_or_create(&state.cache_path())
+        state
+            .account_cache()
             .unwrap()
             .record_weekly_usage(&usage)
             .unwrap();
@@ -2110,32 +2110,24 @@ printf '%s
         let state = state(directory.path());
         state.dashboard_data.lock().unwrap().account_generation = 2;
         assert!(!update_account_if_current(
-            &state.dashboard_data,
+            &state,
             1,
             DashboardAccountState::Available(weekly_account(10)),
-            &state.cache_path(),
         ));
-        assert!(!state.cache_path().exists());
+        assert!(!state.account_cache_path().exists());
         let usage = weekly_account(42);
         assert!(update_account_if_current(
-            &state.dashboard_data,
+            &state,
             2,
             DashboardAccountState::Available(usage.clone()),
-            &state.cache_path(),
         ));
         let mut missing = usage.clone();
         missing.seven_day_window = None;
+        update_account_if_current(&state, 2, DashboardAccountState::Available(missing));
         update_account_if_current(
-            &state.dashboard_data,
-            2,
-            DashboardAccountState::Available(missing),
-            &state.cache_path(),
-        );
-        update_account_if_current(
-            &state.dashboard_data,
+            &state,
             2,
             DashboardAccountState::Unavailable("fixture failure".into()),
-            &state.cache_path(),
         );
         let snapshot = state.account_snapshot().unwrap();
         assert_eq!(snapshot.weekly_history.len(), 1);
@@ -2148,12 +2140,11 @@ printf '%s
         let directory = tempfile::tempdir().unwrap();
         let state = state(directory.path());
         fs::create_dir_all(&state.data_dir).unwrap();
-        fs::create_dir(state.cache_path()).unwrap();
+        fs::create_dir(state.account_cache_path()).unwrap();
         update_account_if_current(
-            &state.dashboard_data,
+            &state,
             0,
             DashboardAccountState::Available(weekly_account(42)),
-            &state.cache_path(),
         );
         let data = state.dashboard_data.lock().unwrap();
         assert!(data.history_error.is_some());
@@ -2161,12 +2152,7 @@ printf '%s
         drop(data);
         let mut missing = weekly_account(0);
         missing.seven_day_window = None;
-        update_account_if_current(
-            &state.dashboard_data,
-            0,
-            DashboardAccountState::Available(missing),
-            &state.cache_path(),
-        );
+        update_account_if_current(&state, 0, DashboardAccountState::Available(missing));
         assert!(state.dashboard_data.lock().unwrap().history_error.is_some());
         let snapshot = state.account_snapshot().unwrap();
         assert!(snapshot.history_error.is_some());
@@ -2182,10 +2168,9 @@ printf '%s
         assert!(state.begin_account_refresh().unwrap().is_none());
         assert!(!state.dashboard_data.lock().unwrap().account_query_in_flight);
         assert!(!update_account_if_current(
-            &state.dashboard_data,
+            &state,
             stale_generation,
             DashboardAccountState::Available(weekly_account(42)),
-            &state.cache_path(),
         ));
         let snapshot = state.refresh_account().unwrap();
         assert_eq!(snapshot.codex_account.status, "unavailable");

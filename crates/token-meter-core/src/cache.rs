@@ -6,8 +6,8 @@ use std::{
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-    params_from_iter,
+    Connection, OpenFlags, OptionalExtension, Params, Statement, Transaction, TransactionBehavior,
+    params, params_from_iter,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -121,6 +121,10 @@ const PROVIDER_SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_provider_limit_minute ON provider_limit_history(minute);";
 
+const ACCOUNT_STATUS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS account_status (
+    id INTEGER PRIMARY KEY CHECK (id = 1), usage BLOB NOT NULL
+);";
+
 const REQUIRED_INDEXES: &[&str] = &[
     "idx_origin_files_rebuild",
     "idx_event_records_origin",
@@ -231,29 +235,9 @@ pub struct TokenEventCache {
 
 impl TokenEventCache {
     pub fn open_or_create(path: &Path) -> Result<Self, CacheError> {
-        if !path.try_exists()? {
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            fs::create_dir_all(parent)?;
-            let temp = tempfile::NamedTempFile::new_in(parent)?;
-            {
-                let mut connection = Connection::open(temp.path())?;
-                create_schema(&mut connection)?;
-            }
-            if let Err(error) = temp.persist_noclobber(path)
-                && error.error.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(error.error.into());
-            }
-        }
+        initialize_database(path, create_schema)?;
         Self::validate_file_without_writing(path)?;
-        let mut connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-        )?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        let mut connection = open_database(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         connection.pragma_update(None, "recursive_triggers", true)?;
         if schema_state(&connection)? != SchemaState::Current
             || !has_all_required_indexes(&connection)?
@@ -265,11 +249,7 @@ impl TokenEventCache {
     }
 
     pub fn validate_file_without_writing(path: &Path) -> Result<(), CacheError> {
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-        )?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        let connection = open_database(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         schema_state(&connection).map(|_| ())
     }
 
@@ -731,41 +711,29 @@ impl TokenEventCache {
                {} ORDER BY timestamp, event_id, priority",
             cutoff_clause(modified_after, "AND timestamp >= ?1"),
         ))?;
-        let rows = statement.query_map(
+        collect_events(
+            &mut statement,
             params_from_iter(modified_after.map(unix_timestamp)),
-            |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            },
-        )?;
-        let mut by_key = std::collections::BTreeMap::new();
-        for row in rows {
-            let (json, device_id, event_id, priority) = row?;
-            let Ok(event) = serde_json::from_slice::<TokenEvent>(&json) else {
-                continue;
-            };
-            let key = (device_id, event_id);
-            if by_key
-                .get(&key)
-                .is_none_or(|(_, existing_priority)| *existing_priority <= priority)
-            {
-                by_key.insert(key, (event, priority));
-            }
+        )
+    }
+
+    pub fn recent_claude_events(
+        path: &Path,
+        since: DateTime<Utc>,
+        device_id: &str,
+    ) -> Result<Vec<TokenEvent>, CacheError> {
+        if !path.try_exists()? {
+            return Ok(Vec::new());
         }
-        let mut events = by_key
-            .into_values()
-            .map(|(event, _)| event)
-            .collect::<Vec<_>>();
-        events.sort_by(|left, right| {
-            left.timestamp
-                .cmp(&right.timestamp)
-                .then(left.id.cmp(&right.id))
-        });
-        Ok(events)
+        let connection = open_database(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(std::time::Duration::from_millis(100))?;
+        let mut statement = connection.prepare(
+            "SELECT event_json, device_id, event_id, priority FROM event_records
+             WHERE origin_kind IN ('local_log', 'hermes_database')
+               AND timestamp >= ?1 AND source = 'claude' AND device_id = ?2
+             ORDER BY timestamp, event_id, priority",
+        )?;
+        collect_events(&mut statement, params![unix_timestamp(since), device_id])
     }
 
     pub(crate) fn legacy_local_events(
@@ -898,6 +866,30 @@ impl TokenEventCache {
             .into_iter()
             .filter_map(|(path, source)| parse_source(&source).map(|source| (path, source)))
             .collect())
+    }
+}
+
+pub struct AccountCache {
+    connection: Connection,
+}
+
+impl AccountCache {
+    pub fn open_or_create(path: &Path, legacy_path: &Path) -> Result<Self, CacheError> {
+        initialize_database(path, |connection| {
+            let transaction = connection.transaction()?;
+            transaction.execute_batch(WEEKLY_HISTORY_SCHEMA)?;
+            transaction.execute_batch(PROVIDER_SCHEMA)?;
+            transaction.execute_batch(ACCOUNT_STATUS_SCHEMA)?;
+            if legacy_path.try_exists()? {
+                copy_legacy_accounts(&transaction, legacy_path)?;
+            }
+            transaction.commit()?;
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+            Ok(())
+        })?;
+        Ok(Self {
+            connection: open_database(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?,
+        })
     }
 
     pub fn provider_value<T: serde::de::DeserializeOwned>(
@@ -1043,9 +1035,6 @@ impl TokenEventCache {
     }
 
     pub fn record_account_usage(&self, usage: &CodexAccountUsage) -> Result<(), CacheError> {
-        self.connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS account_status (id INTEGER PRIMARY KEY CHECK (id = 1), usage BLOB NOT NULL)",
-        )?;
         self.record_weekly_usage(usage)?;
         self.connection.execute(
             "INSERT OR REPLACE INTO account_status VALUES (1, ?1)",
@@ -1111,7 +1100,9 @@ impl TokenEventCache {
         })
         .collect()
     }
+}
 
+impl TokenEventCache {
     pub fn clear(&self) -> Result<(), CacheError> {
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
@@ -1326,6 +1317,44 @@ impl TokenEventCache {
     }
 }
 
+fn collect_events(
+    statement: &mut Statement<'_>,
+    parameters: impl Params,
+) -> Result<Vec<TokenEvent>, CacheError> {
+    let rows = statement.query_map(parameters, |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut by_key = std::collections::BTreeMap::new();
+    for row in rows {
+        let (json, device_id, event_id, priority) = row?;
+        let Ok(event) = serde_json::from_slice::<TokenEvent>(&json) else {
+            continue;
+        };
+        let key = (device_id, event_id);
+        if by_key
+            .get(&key)
+            .is_none_or(|(_, existing_priority)| *existing_priority <= priority)
+        {
+            by_key.insert(key, (event, priority));
+        }
+    }
+    let mut events = by_key
+        .into_values()
+        .map(|(event, _)| event)
+        .collect::<Vec<_>>();
+    events.sort_by(|left, right| {
+        left.timestamp
+            .cmp(&right.timestamp)
+            .then(left.id.cmp(&right.id))
+    });
+    Ok(events)
+}
+
 fn insert_origin(
     connection: &Connection,
     origin_kind: OriginKind,
@@ -1351,6 +1380,76 @@ fn insert_origin(
             unix_timestamp(Utc::now()),
         ],
     )?;
+    Ok(())
+}
+
+fn open_database(path: &Path, flags: OpenFlags) -> Result<Connection, CacheError> {
+    let connection = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_FULL_MUTEX)?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(connection)
+}
+
+fn initialize_database(
+    path: &Path,
+    initialize: impl FnOnce(&mut Connection) -> Result<(), CacheError>,
+) -> Result<(), CacheError> {
+    if path.try_exists()? {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut connection = Connection::open(temp.path())?;
+        initialize(&mut connection)?;
+    }
+    if let Err(error) = temp.persist_noclobber(path)
+        && error.error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error.error.into());
+    }
+    Ok(())
+}
+
+fn copy_legacy_accounts(destination: &Connection, legacy_path: &Path) -> Result<(), CacheError> {
+    let mut source = open_database(legacy_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // Read all legacy tables from the same committed snapshot, including any data in the WAL.
+    let source = source.transaction()?;
+    schema_state(&source)?;
+    let mut missing_provider_tables = false;
+    for (table, columns) in [
+        ("weekly_usage_history", 4),
+        ("account_status", 2),
+        ("provider_account_status", 4),
+        ("provider_limit_history", 7),
+    ] {
+        if !source.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )? {
+            missing_provider_tables |= table.starts_with("provider_");
+            continue;
+        }
+        let mut select = source.prepare(&format!("SELECT * FROM {table}"))?;
+        let mut rows = select.query([])?;
+        let parameters = vec!["?"; columns].join(", ");
+        let mut insert =
+            destination.prepare(&format!("INSERT INTO {table} VALUES ({parameters})"))?;
+        while let Some(row) = rows.next()? {
+            let values = (0..columns)
+                .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                .collect::<Result<Vec<_>, _>>()?;
+            insert.execute(params_from_iter(values))?;
+        }
+    }
+    if missing_provider_tables {
+        seed_legacy_codex_limits(destination)?;
+    }
+    source.commit()?;
     Ok(())
 }
 
@@ -1538,34 +1637,7 @@ fn migrate_known_schema(connection: &mut Connection) -> Result<(), CacheError> {
     }
     transaction.execute_batch(WEEKLY_HISTORY_SCHEMA)?;
     transaction.execute_batch(PROVIDER_SCHEMA)?;
-    transaction.execute("INSERT OR IGNORE INTO provider_limit_history
-        SELECT 'codex', 'default', 'weekly', minute, fetched_at, used_percent, resets_at FROM weekly_usage_history", [])?;
-    let has_legacy: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'account_status')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_legacy {
-        let payload = transaction
-            .query_row("SELECT usage FROM account_status WHERE id = 1", [], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })
-            .optional()?;
-        if let Some(usage) =
-            payload.and_then(|payload| serde_json::from_slice::<CodexAccountUsage>(&payload).ok())
-        {
-            let fetched_at = usage.fetched_at;
-            let status = LocalAccountStatus {
-                fetched_at: Some(fetched_at),
-                limits: Some(usage.into()),
-                ..Default::default()
-            };
-            transaction.execute(
-                "INSERT OR IGNORE INTO provider_account_status VALUES ('codex', 'default', ?1, ?2)",
-                params![limit_time(fetched_at), serde_json::to_vec(&status)?],
-            )?;
-        }
-    }
+    seed_legacy_codex_limits(&transaction)?;
     transaction.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_origin_files_rebuild
             ON origin_files(origin_kind, parser_version, origin_path);
@@ -1582,6 +1654,38 @@ fn migrate_known_schema(connection: &mut Connection) -> Result<(), CacheError> {
     )?;
     transaction.commit()?;
     validate_schema(connection)
+}
+
+fn seed_legacy_codex_limits(connection: &Connection) -> Result<(), CacheError> {
+    connection.execute("INSERT OR IGNORE INTO provider_limit_history
+        SELECT 'codex', 'default', 'weekly', minute, fetched_at, used_percent, resets_at FROM weekly_usage_history", [])?;
+    let has_legacy: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'account_status')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_legacy {
+        let payload = connection
+            .query_row("SELECT usage FROM account_status WHERE id = 1", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()?;
+        if let Some(usage) =
+            payload.and_then(|payload| serde_json::from_slice::<CodexAccountUsage>(&payload).ok())
+        {
+            let fetched_at = usage.fetched_at;
+            let status = LocalAccountStatus {
+                fetched_at: Some(fetched_at),
+                limits: Some(usage.into()),
+                ..Default::default()
+            };
+            connection.execute(
+                "INSERT OR IGNORE INTO provider_account_status VALUES ('codex', 'default', ?1, ?2)",
+                params![limit_time(fetched_at), serde_json::to_vec(&status)?],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn has_all_required_indexes(connection: &Connection) -> Result<bool, CacheError> {
@@ -1709,6 +1813,13 @@ pub enum CacheError {
     FixtureTooLarge { actual: u64, maximum: u64 },
 }
 
+impl CacheError {
+    pub fn is_database_busy(&self) -> bool {
+        matches!(self, Self::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(error.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1727,12 +1838,123 @@ mod tests {
     }
 
     #[test]
+    fn account_migration_and_refresh_do_not_wait_for_the_usage_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let usage_path = directory.path().join("usage.sqlite");
+        let account_path = directory.path().join("accounts.sqlite");
+        let scanner = TokenEventCache::open_or_create(&usage_path).unwrap();
+        crate::usage_index::prepare(&scanner).unwrap();
+        let legacy = AccountCache {
+            connection: open_database(&usage_path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap(),
+        };
+        legacy
+            .connection
+            .execute_batch(ACCOUNT_STATUS_SCHEMA)
+            .unwrap();
+        let now = Utc::now();
+        legacy
+            .record_account_usage(&account_usage(now, 25))
+            .unwrap();
+        let sample = LimitSample {
+            fetched_at: now,
+            used_percent: 25,
+            resets_at: None,
+        };
+        let history = LimitHistory::from([("weekly".into(), vec![sample])]);
+        legacy
+            .record_provider(AccountProvider::Codex, "profile", now, &25, &history, false)
+            .unwrap();
+        legacy
+            .record_provider(
+                AccountProvider::Antigravity,
+                "cli",
+                now,
+                &50,
+                &LimitHistory::new(),
+                false,
+            )
+            .unwrap();
+
+        let scan = Transaction::new_unchecked(&scanner.connection, TransactionBehavior::Immediate)
+            .unwrap();
+        legacy
+            .connection
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        assert!(
+            legacy
+                .record_provider(AccountProvider::Codex, "profile", now, &26, &history, false)
+                .unwrap_err()
+                .is_database_busy()
+        );
+        let accounts = AccountCache::open_or_create(&account_path, &usage_path).unwrap();
+        assert_eq!(
+            accounts.last_account_usage().unwrap(),
+            legacy.last_account_usage().unwrap()
+        );
+        assert_eq!(
+            accounts.weekly_usage_history(now).unwrap(),
+            legacy.weekly_usage_history(now).unwrap()
+        );
+        assert_eq!(
+            accounts
+                .provider_history(AccountProvider::Codex, "profile", now)
+                .unwrap(),
+            history
+        );
+        for (provider, id, previous) in [
+            (AccountProvider::Codex, "profile", 25),
+            (AccountProvider::Antigravity, "cli", 50),
+        ] {
+            assert_eq!(
+                accounts.provider_value::<i64>(provider, id).unwrap(),
+                Some(previous)
+            );
+            accounts
+                .record_provider(
+                    provider,
+                    id,
+                    now,
+                    &(previous + 1),
+                    &LimitHistory::new(),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                legacy.provider_value::<i64>(provider, id).unwrap(),
+                Some(previous)
+            );
+        }
+        scan.commit().unwrap();
+
+        let restarted = AccountCache::open_or_create(&account_path, &usage_path).unwrap();
+        assert_eq!(
+            restarted
+                .provider_value::<i64>(AccountProvider::Codex, "profile")
+                .unwrap(),
+            Some(26)
+        );
+        assert_eq!(
+            restarted
+                .provider_value::<i64>(AccountProvider::Antigravity, "cli")
+                .unwrap(),
+            Some(51)
+        );
+    }
+
+    #[test]
     fn migrates_legacy_limits_and_merges_the_most_recent_sample_in_a_minute() {
         use crate::account::CodexRateLimitWindow;
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cache.sqlite");
-        let cache = TokenEventCache::open_or_create(&path).unwrap();
+        let cache = AccountCache {
+            connection: TokenEventCache::open_or_create(&path).unwrap().connection,
+        };
+        cache
+            .connection
+            .execute_batch(ACCOUNT_STATUS_SCHEMA)
+            .unwrap();
         let now = Utc::now();
         let minute = DateTime::from_timestamp(now.timestamp().div_euclid(60) * 60, 0).unwrap();
         let legacy = CodexAccountUsage {
@@ -1751,7 +1973,8 @@ mod tests {
             .execute_batch("DROP TABLE provider_account_status; DROP TABLE provider_limit_history;")
             .unwrap();
         drop(cache);
-        let cache = TokenEventCache::open_or_create(&path).unwrap();
+        let cache =
+            AccountCache::open_or_create(&directory.path().join("accounts.sqlite"), &path).unwrap();
         let status = cache
             .provider_value::<LocalAccountStatus>(AccountProvider::Codex, "default")
             .unwrap()
@@ -1789,6 +2012,7 @@ mod tests {
     fn weekly_history_keeps_latest_original_sample_and_survives_cache_clear_and_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cache.sqlite");
+        let accounts = directory.path().join("accounts.sqlite");
         let minute = DateTime::parse_from_rfc3339("2026-10-21T01:02:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -1798,7 +2022,7 @@ mod tests {
         );
         let next = account_usage(minute + Duration::minutes(1), 0);
         {
-            let cache = TokenEventCache::open_or_create(&path).unwrap();
+            let cache = AccountCache::open_or_create(&accounts, &path).unwrap();
             cache
                 .record_weekly_usage(&account_usage(minute, 20))
                 .unwrap();
@@ -1807,9 +2031,12 @@ mod tests {
                 .record_weekly_usage(&account_usage(minute + Duration::seconds(30), 30))
                 .unwrap();
             cache.record_weekly_usage(&next).unwrap();
-            cache.clear().unwrap();
+            TokenEventCache::open_or_create(&path)
+                .unwrap()
+                .clear()
+                .unwrap();
         }
-        let cache = TokenEventCache::open_or_create(&path).unwrap();
+        let cache = AccountCache::open_or_create(&accounts, &path).unwrap();
         let history = cache.weekly_usage_history(minute).unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].fetched_at, latest.fetched_at);
@@ -1824,8 +2051,11 @@ mod tests {
     #[test]
     fn weekly_history_retains_seven_days_and_never_synthesizes_missing_windows() {
         let directory = tempfile::tempdir().unwrap();
-        let cache =
-            TokenEventCache::open_or_create(&directory.path().join("cache.sqlite")).unwrap();
+        let cache = AccountCache::open_or_create(
+            &directory.path().join("accounts.sqlite"),
+            &directory.path().join("cache.sqlite"),
+        )
+        .unwrap();
         let now = DateTime::parse_from_rfc3339("2026-10-21T01:02:30Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -1871,7 +2101,14 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(cache.weekly_usage_history(Utc::now()).unwrap().is_empty());
+        let accounts =
+            AccountCache::open_or_create(&directory.path().join("accounts.sqlite"), &path).unwrap();
+        assert!(
+            accounts
+                .weekly_usage_history(Utc::now())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

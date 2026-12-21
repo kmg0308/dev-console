@@ -5,7 +5,6 @@ use chrono::{DateTime, Utc};
 
 use crate::CACHE_PARSER_VERSION;
 use crate::cache::{FileSnapshot, OriginKind, TokenEventCache};
-use crate::limit_sync::{DeviceLimits, SharedLimitAccount};
 use crate::models::{SyncFolderStatus, TokenDeviceMetadata, TokenEvent, TokenSource};
 use crate::sync::{
     LedgerRead, SyncLedgerRecord, dataless_ledger_snapshot, read_ledger_cancelable,
@@ -37,22 +36,6 @@ impl<'a> TokenSyncStore<'a> {
     pub fn with_cache(mut self, cache: &'a TokenEventCache) -> Self {
         self.cache = Some(cache);
         self
-    }
-
-    pub fn publish_limits(
-        &self,
-        accounts: Vec<SharedLimitAccount>,
-    ) -> Result<(), crate::sync::SyncError> {
-        DeviceLimits::new(
-            self.local_device.id.clone(),
-            self.local_device.name.clone(),
-            accounts,
-        )
-        .publish(&self.folder)
-    }
-
-    pub fn remote_limits(&self, now: DateTime<Utc>) -> Vec<DeviceLimits> {
-        DeviceLimits::read_remote(&self.folder, &self.local_device.id, now, self.cache)
     }
 
     pub fn local_ledger_path(&self) -> PathBuf {

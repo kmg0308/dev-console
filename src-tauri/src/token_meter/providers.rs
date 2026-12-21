@@ -5,10 +5,9 @@ use token_meter_core::{
     account_service::{fetch_codex_profile, login_codex_account},
     antigravity_account, claude_account,
     limit_sync::{
-        LimitHistory, LimitSample, LocalAccountStatus, SharedLimitAccount, merge_history,
-        sync_account_key,
+        DeviceLimits, LimitHistory, LimitSample, LocalAccountStatus, SharedLimitAccount,
+        merge_history, sync_account_key,
     },
-    models::TokenSource,
     settings::{AccountProvider, ProviderAccountProfile},
     sync::privacy_hash,
 };
@@ -238,7 +237,7 @@ impl TokenMeterState {
             .ok()
             .and_then(|text| text.parse::<u64>().ok())
             .unwrap_or(0);
-        let cache = TokenEventCache::open_or_create(&self.cache_path()).map_err(string_error)?;
+        let cache = self.account_cache().map_err(string_error)?;
         let mut status: LocalAccountStatus = cache
             .provider_value(provider, id)
             .map_err(string_error)?
@@ -412,12 +411,11 @@ impl TokenMeterState {
                 }
             });
         }
-        let cache = TokenEventCache::open_or_create(&self.cache_path()).map_err(string_error)?;
-        self.sync_limits(&self.load_settings()?, &cache);
+        self.sync_limits(&self.load_settings()?);
         first_error.map_or(Ok(()), Err)
     }
 
-    pub(super) fn sync_limits(&self, settings: &TokenMeterSettings, cache: &TokenEventCache) {
+    pub(super) fn sync_limits(&self, settings: &TokenMeterSettings) {
         if self.source_isolation_root.is_some() {
             return;
         }
@@ -430,6 +428,9 @@ impl TokenMeterState {
         if lock.try_lock().is_err() {
             return;
         }
+        let Ok(cache) = self.account_cache() else {
+            return;
+        };
         let since = Utc::now() - ChronoDuration::days(7);
         let mut accounts = BTreeMap::<AccountKey, SharedLimitAccount>::new();
         for provider in AccountProvider::ALL {
@@ -459,22 +460,13 @@ impl TokenMeterState {
                 }
             }
         }
-        let store = self.limit_store(settings, folder, cache);
-        let _ = store.publish_limits(accounts.into_values().collect());
-        store.remote_limits(Utc::now());
-    }
-
-    fn limit_store<'a>(
-        &self,
-        settings: &TokenMeterSettings,
-        folder: &Path,
-        cache: &'a TokenEventCache,
-    ) -> TokenSyncStore<'a> {
-        TokenSyncStore::new(
-            folder,
-            TokenDeviceMetadata::new(&settings.local_device_id, &self.local_device_name),
-        )
-        .with_cache(cache)
+        let limits = DeviceLimits::new(
+            settings.local_device_id.clone(),
+            self.local_device_name.clone(),
+            accounts.into_values().collect(),
+        );
+        let _ = limits.publish(folder);
+        DeviceLimits::read_remote(folder, &settings.local_device_id, Utc::now(), Some(&cache));
     }
 
     fn provider_accounts(
@@ -483,13 +475,12 @@ impl TokenMeterState {
     ) -> Result<ProviderAccounts, String> {
         self.account_access()?;
         let settings = self.load_settings()?;
-        let cache = TokenEventCache::open_or_create(&self.cache_path()).map_err(string_error)?;
+        let cache = self.account_cache().map_err(string_error)?;
         let now = Utc::now();
         let since = now - ChronoDuration::days(7);
         let mut views = Vec::new();
         let devices = sync_folder(&settings).map_or_else(Vec::new, |folder| {
-            self.limit_store(&settings, folder, &cache)
-                .remote_limits(now)
+            DeviceLimits::read_remote(folder, &settings.local_device_id, now, Some(&cache))
         });
         let mut shared = BTreeMap::<AccountKey, (SharedLimitAccount, String)>::new();
         for device in devices {
@@ -509,27 +500,32 @@ impl TokenMeterState {
             }
         }
 
-        let has_claude = provider.is_none_or(|provider| provider == AccountProvider::Claude);
-        let mut claude_activity = BTreeMap::<String, (i64, i64)>::new();
-        if has_claude {
-            for event in cache
-                .events(Some(since))
-                .map_err(string_error)?
-                .into_iter()
-                .filter(|event| {
-                    event.source == TokenSource::Claude
-                        && event.device_id == settings.local_device_id
-                })
-            {
-                let totals = claude_activity
-                    .entry(event.account_id.unwrap_or_else(|| "default".into()))
-                    .or_default();
-                totals.1 = totals.1.saturating_add(event.usage.total);
-                if event.timestamp >= now - ChronoDuration::hours(5) {
-                    totals.0 = totals.0.saturating_add(event.usage.total);
+        let claude_activity = if provider.is_none_or(|provider| provider == AccountProvider::Claude)
+        {
+            match TokenEventCache::recent_claude_events(
+                &self.cache_path(),
+                since,
+                &settings.local_device_id,
+            ) {
+                Ok(events) => {
+                    let mut activity = BTreeMap::<String, (i64, i64)>::new();
+                    for event in events {
+                        let totals = activity
+                            .entry(event.account_id.unwrap_or_else(|| "default".into()))
+                            .or_default();
+                        totals.1 = totals.1.saturating_add(event.usage.total);
+                        if event.timestamp >= now - ChronoDuration::hours(5) {
+                            totals.0 = totals.0.saturating_add(event.usage.total);
+                        }
+                    }
+                    Some(activity)
                 }
+                Err(error) if error.is_database_busy() => None,
+                Err(error) => return Err(string_error(error)),
             }
-        }
+        } else {
+            None
+        };
         let mut linked = BTreeSet::new();
         for provider in AccountProvider::ALL
             .into_iter()
@@ -580,16 +576,17 @@ impl TokenMeterState {
                 {
                     continue;
                 }
-                let activity = (provider == AccountProvider::Claude).then(|| {
-                    let (short, weekly) = claude_activity
-                        .get(&profile.id)
-                        .copied()
-                        .unwrap_or_default();
-                    AccountActivity {
-                        five_hour: short.to_string(),
-                        weekly: weekly.to_string(),
-                    }
-                });
+                let activity = claude_activity
+                    .as_ref()
+                    .filter(|_| provider == AccountProvider::Claude)
+                    .map(|activity| {
+                        let (short, weekly) =
+                            activity.get(&profile.id).copied().unwrap_or_default();
+                        AccountActivity {
+                            five_hour: short.to_string(),
+                            weekly: weekly.to_string(),
+                        }
+                    });
                 profile.data_dir = self
                     .profile_dir(&settings, &profile)
                     .map(|path| path.to_string_lossy().into_owned());
@@ -861,9 +858,8 @@ impl TokenMeterState {
             );
             self.verify_profile_folder(settings, &account, path)?;
             let cache = (account.external_user_id.is_some()
-                && account.external_account_id.is_some()
-                && self.cache_path().is_file())
-            .then(|| TokenEventCache::open_or_create(&self.cache_path()).ok())
+                && account.external_account_id.is_some())
+            .then(|| self.account_cache().ok())
             .flatten();
             let existing = settings.profiles(provider).find(|profile| {
                 let mut identity = profile.clone();
@@ -1407,7 +1403,7 @@ esac
         let minute =
             chrono::DateTime::from_timestamp(now.timestamp().div_euclid(60) * 60 - 60, 0).unwrap();
         let sample = |host: &TokenMeterState, provider: AccountProvider, id: &str, at, used| {
-            let cache = TokenEventCache::open_or_create(&host.cache_path()).unwrap();
+            let cache = host.account_cache().unwrap();
             let status = LocalAccountStatus {
                 fetched_at: Some(at),
                 limits: Some(LimitSnapshot {
