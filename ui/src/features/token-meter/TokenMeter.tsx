@@ -630,12 +630,13 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
           <div className="tm-summary-actions"><button className={`tm-icon-button tm-compact-icon${exact ? " selected" : ""}`} type="button" aria-label="Show exact token counts with separators" aria-pressed={exact} onClick={() => void saveExactNumbers(!exact)}><NumberCircleZero weight={exact ? "fill" : "bold"} /></button>{(collecting || waitingForDatabase) && <span className="tm-scanning" role="status"><ArrowsClockwise className="tm-spin" weight="bold" />{waitingForDatabase ? "Waiting for database" : "Scanning"}</span>}</div>
         </div>
         <p className={`tm-total${exact ? " exact" : ""}`} id="tm-summary-title">{formatTokens(snapshot.total.total, exact)} <span>tokens</span></p>
-        <dl className="tm-metrics">
+        <dl className="tm-metrics tm-overflow-row" tabIndex={0}>
           {chartSeries.map((item) => <div key={item.id}><dt><i className="tm-dot" style={{ backgroundColor: item.color }} />{item.name}</dt><dd>{formatTokens(item.total, exact)}</dd></div>)}
           <div><dt>Sessions</dt><dd>{integer.format(snapshot.sessionCount)}</dd></div>
           {snapshot.settings.syncFolderPath && <div><dt>Devices</dt><dd>{integer.format(snapshot.filterOptions.devices.length)}</dd></div>}
+          <div><dt>Previous</dt><dd>{formatTokens(previous, exact)}</dd></div>
+          <div><dt>Change</dt><dd className={change != null && change > 0 ? "tm-warning" : change != null && change < 0 ? "tm-positive" : ""}>{change == null ? (BigInt(snapshot.total.total) > 0n && previous === "0" ? "New" : "0%") : `${change > 0 ? "+" : ""}${Math.round(change)}%`}</dd></div>
         </dl>
-        <dl className="tm-metrics tm-comparison"><div><dt>Previous</dt><dd>{formatTokens(previous, exact)}</dd></div><div><dt>Change</dt><dd className={change != null && change > 0 ? "tm-warning" : change != null && change < 0 ? "tm-positive" : ""}>{change == null ? (BigInt(snapshot.total.total) > 0n && previous === "0" ? "New" : "0%") : `${change > 0 ? "+" : ""}${Math.round(change)}%`}</dd></div></dl>
       </section>
 
       {refreshError && <div className="tm-notice tm-error" role="alert"><Warning weight="bold" /><div><strong>Refresh failed.</strong> {refreshError}</div></div>}

@@ -388,7 +388,7 @@ function QuotaReadings({ account, provider, pending, now, formatDate }: {
     else groups.set(group, [window]);
   }
   if (groups.size === 0) groups.set("", []);
-  return Array.from(groups, ([group, entries]) => (
+  const readings = Array.from(groups, ([group, entries]) => (
     <div className="tm-quota-group" key={group}>
       {group && <h4>{group}</h4>}
       <div className="tm-limit-grid">
@@ -410,6 +410,9 @@ function QuotaReadings({ account, provider, pending, now, formatDate }: {
       </div>
     </div>
   ));
+  return groups.size > 1
+    ? <div className="tm-quota-groups tm-overflow-row" role="group" aria-label="Antigravity limit groups" tabIndex={0}>{readings}</div>
+    : readings;
 }
 
 function accountName(account: ProviderAccount) {
