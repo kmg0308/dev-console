@@ -116,6 +116,117 @@ pub fn read_ledger_cancelable(
     })
 }
 
+/// Only our own successful, metadata-checked append can skip reading the
+/// complete prefix. Cloud copies and external changes must prove byte equality.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedAppend {
+    file_identity: String,
+    file_size: u64,
+    modified_at: SystemTime,
+}
+
+pub(crate) struct CachedPrefix<'a> {
+    pub size: u64,
+    pub fingerprints: &'a str,
+    pub append: Option<&'a VerifiedAppend>,
+}
+
+/// Cache-only fingerprints of fixed-size byte ranges. The last partial block
+/// is recomputed on append, without keeping any record data in the marker.
+const FINGERPRINT_BLOCK: u64 = 4 * 1024 * 1024;
+const HEX_LEN: usize = 64;
+
+pub(crate) fn read_ledger_for_cache(
+    path: &Path,
+    prefix: Option<CachedPrefix<'_>>,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<(LedgerRead, String, bool), SyncError> {
+    with_ledger_lock(path, |boundary| {
+        let (mut file, identity) = open_regular_nofollow(path, OpenOptions::new().read(true))?;
+        boundary.validate_target(path, Some(identity))?;
+        let metadata = file.metadata()?;
+        let size = metadata.len();
+        let current = VerifiedAppend {
+            file_identity: identity.cache_token(),
+            file_size: size,
+            modified_at: metadata.modified()?,
+        };
+        let mut hashes = String::new();
+        let mut offset = 0;
+        if let Some(old) = prefix.filter(|old| {
+            old.size <= size
+                && old.fingerprints.len() == old.size.div_ceil(FINGERPRINT_BLOCK) as usize * HEX_LEN
+                && old.fingerprints.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            if old.append == Some(&current) {
+                offset = old.size;
+                let complete = (offset / FINGERPRINT_BLOCK) as usize * HEX_LEN;
+                hashes.push_str(&old.fingerprints[..complete]);
+            } else {
+                hash_blocks(&mut file, old.size, &mut hashes, is_cancelled)?;
+                if hashes == old.fingerprints {
+                    offset = old.size;
+                }
+                if old.size != size && !old.size.is_multiple_of(FINGERPRINT_BLOCK) {
+                    hashes.truncate(hashes.len() - HEX_LEN);
+                }
+            }
+        }
+        hash_blocks(&mut file, size, &mut hashes, is_cancelled)?;
+        let mut delta = offset > 0;
+        let ledger = if offset == size && delta {
+            LedgerRead {
+                file_size: size,
+                file_identity: Some(current.file_identity),
+                modified_at: Some(current.modified_at),
+                ..LedgerRead::default()
+            }
+        } else {
+            match read_ledger_file(&mut file, offset, None, is_cancelled) {
+                Err(SyncError::RequiresFullRead) if delta => {
+                    delta = false;
+                    read_ledger_file(&mut file, 0, None, is_cancelled)?
+                }
+                result => result?,
+            }
+        };
+        let end = file.metadata()?;
+        boundary.validate_target(path, Some(identity))?;
+        if end.len() != size || end.modified()? != current.modified_at {
+            return Err(identity_changed("sync ledger changed during read").into());
+        }
+        Ok((ledger, hashes, delta))
+    })
+}
+
+fn hash_blocks(
+    file: &mut fs::File,
+    size: u64,
+    hashes: &mut String,
+    is_cancelled: &mut impl FnMut() -> bool,
+) -> Result<(), SyncError> {
+    use std::fmt::Write as _;
+    let start = (hashes.len() / HEX_LEN) as u64 * FINGERPRINT_BLOCK;
+    if start >= size {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut remaining = size - start;
+    let mut bytes = vec![0; remaining.min(FINGERPRINT_BLOCK) as usize];
+    while remaining > 0 {
+        if is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
+        let len = remaining.min(FINGERPRINT_BLOCK) as usize;
+        file.read_exact(&mut bytes[..len])?;
+        for byte in Sha256::digest(&bytes[..len]) {
+            write!(hashes, "{byte:02x}").expect("writing into a String");
+        }
+        remaining -= len as u64;
+    }
+    Ok(())
+}
+
 pub(crate) fn verified_ledger_snapshot(
     path: &Path,
 ) -> Result<(PathBuf, u64, SystemTime, String), SyncError> {
@@ -370,12 +481,9 @@ fn read_ledger_file(
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<LedgerSchema>(&line) {
-            Ok(schema) if matches!(schema.schema_version, 1 | SYNC_SCHEMA_VERSION) => {
-                match serde_json::from_str::<SyncLedgerRecord>(&line) {
-                    Ok(record) => records.push(record),
-                    Err(_) => parse_error_count += 1,
-                }
+        match serde_json::from_str::<SyncLedgerRecord>(&line) {
+            Ok(record) if matches!(record.schema_version, 1 | SYNC_SCHEMA_VERSION) => {
+                records.push(record)
             }
             Ok(_) | Err(_) => parse_error_count += 1,
         }
@@ -463,12 +571,23 @@ pub fn write_local_ledger_v2_cached(
     records: impl IntoIterator<Item = SyncLedgerRecord>,
     replace_existing: bool,
     cached: Option<(u64, f64, String, HashSet<String>)>,
-    mut is_cancelled: impl FnMut() -> bool,
+    is_cancelled: impl FnMut() -> bool,
 ) -> Result<usize, SyncError> {
+    write_and_track_append(path, records, replace_existing, cached, is_cancelled)
+        .map(|(count, _)| count)
+}
+
+pub(crate) fn write_and_track_append(
+    path: &Path,
+    records: impl IntoIterator<Item = SyncLedgerRecord>,
+    replace_existing: bool,
+    cached: Option<(u64, f64, String, HashSet<String>)>,
+    mut is_cancelled: impl FnMut() -> bool,
+) -> Result<(usize, Option<VerifiedAppend>), SyncError> {
     with_ledger_lock(path, |boundary| {
         let records = sorted_v2_records(records)?;
         if records.is_empty() {
-            return Ok(0);
+            return Ok((0, None));
         }
         if !replace_existing && let Some(cached) = cached {
             return append_new_v2_records_unlocked(
@@ -485,7 +604,7 @@ pub fn write_local_ledger_v2_cached(
                 return Err(SyncError::Cancelled);
             }
             rewrite_local_ledger_v2_unlocked(path, &records, existing, boundary)?;
-            Ok(records.len())
+            Ok((records.len(), None))
         } else {
             drop(existing);
             append_new_v2_records_unlocked(path, records, None, &mut is_cancelled, boundary)
@@ -834,6 +953,7 @@ pub fn append_new_v2_records(
     let candidates = sorted_v2_records(candidates)?;
     with_ledger_lock(path, |boundary| {
         append_new_v2_records_unlocked(path, candidates, None, &mut || false, boundary)
+            .map(|(count, _)| count)
     })
 }
 
@@ -843,16 +963,18 @@ fn append_new_v2_records_unlocked(
     cached: Option<(u64, f64, String, HashSet<String>)>,
     is_cancelled: &mut impl FnMut() -> bool,
     boundary: &LedgerBoundary,
-) -> Result<usize, SyncError> {
+) -> Result<(usize, Option<VerifiedAppend>), SyncError> {
     let mut options = OpenOptions::new();
     options.read(true).append(true);
     let mut file = open_optional_regular_nofollow(path, &mut options)?;
+    let mut matched = false;
     let existing_keys = if let Some((file, identity)) = file.as_mut() {
         boundary.validate_target(path, Some(*identity))?;
         if let Some((size, modified_at, cached_identity, keys)) = cached
             && metadata_matches(&file.metadata()?, size, modified_at)
             && identity.cache_token() == cached_identity
         {
+            matched = true;
             keys
         } else {
             if requires_local_ledger_replacement_file(file, &mut *is_cancelled)? {
@@ -872,7 +994,7 @@ fn append_new_v2_records_unlocked(
         .filter(|record| !existing_keys.contains(&record.identity_key()))
         .collect::<Vec<_>>();
     if candidates.is_empty() {
-        return Ok(0);
+        return Ok((0, None));
     }
     if is_cancelled() {
         return Err(SyncError::Cancelled);
@@ -900,7 +1022,17 @@ fn append_new_v2_records_unlocked(
     write_lines(&mut file, &candidates)?;
     file.sync_data()?;
     boundary.validate_target(path, Some(identity))?;
-    Ok(candidates.len())
+    let append = if matched {
+        let metadata = file.metadata()?;
+        Some(VerifiedAppend {
+            file_identity: identity.cache_token(),
+            file_size: metadata.len(),
+            modified_at: metadata.modified()?,
+        })
+    } else {
+        None
+    };
+    Ok((candidates.len(), append))
 }
 
 fn metadata_matches(metadata: &fs::Metadata, size: u64, modified_at: f64) -> bool {
@@ -1534,6 +1666,66 @@ mod tests {
                 name.contains(".tmp-") || name.contains(".backup-") || name.contains(".rollback-")
             })
             .collect()
+    }
+
+    #[test]
+    fn verified_append_extends_partial_block_and_cloud_verification_checks_earlier_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("devices/mac-a.jsonl");
+        let mut old = record("mac-a", "first", 1);
+        old.model = "a".repeat(FINGERPRINT_BLOCK as usize);
+        rewrite_local_ledger_v2(&path, [old]).unwrap();
+        let (first, hashes, _) = read_ledger_for_cache(&path, None, &mut || false).unwrap();
+        assert_eq!(hashes.len(), 2 * HEX_LEN);
+        let (_, size, modified, identity) = verified_ledger_snapshot(&path).unwrap();
+        let hint = (
+            size,
+            modified.duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
+            identity,
+            HashSet::new(),
+        );
+        let (_, append) = write_and_track_append(
+            &path,
+            [record("mac-a", "second", 2)],
+            false,
+            Some(hint),
+            || false,
+        )
+        .unwrap();
+        assert!(append.is_some());
+        let (tail, updated, delta) = read_ledger_for_cache(
+            &path,
+            Some(CachedPrefix {
+                size: first.file_size,
+                fingerprints: &hashes,
+                append: append.as_ref(),
+            }),
+            &mut || false,
+        )
+        .unwrap();
+        assert!(delta);
+        assert_eq!(tail.records.len(), 1);
+        assert_eq!(tail.records[0].event_id, "second");
+        let (_, complete, _) = read_ledger_for_cache(&path, None, &mut || false).unwrap();
+        assert_eq!(updated, complete);
+        // Mutating only the first block must invalidate the entire prefix.
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(FINGERPRINT_BLOCK / 2)).unwrap();
+        file.write_all(b"b").unwrap();
+        drop(file);
+        let (replacement, _, delta) = read_ledger_for_cache(
+            &path,
+            Some(CachedPrefix {
+                size: tail.file_size,
+                fingerprints: &updated,
+                append: None,
+            }),
+            &mut || false,
+        )
+        .unwrap();
+        assert!(!delta);
+        assert_eq!(replacement.records.len(), 2);
+        assert!(replacement.records[0].model.contains('b'));
     }
 
     #[test]

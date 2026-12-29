@@ -66,8 +66,12 @@ pub fn start_of_day(timestamp: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 fn roll_up(events: &[TokenEvent]) -> Vec<Rollup> {
+    roll_up_weighted(events.iter().map(|event| (event, 1)))
+}
+
+fn roll_up_weighted<'a>(events: impl IntoIterator<Item = (&'a TokenEvent, usize)>) -> Vec<Rollup> {
     let mut groups = BTreeMap::new();
-    for event in events {
+    for (event, count) in events {
         let key = (
             event.source,
             &event.device_id,
@@ -83,7 +87,7 @@ fn roll_up(events: &[TokenEvent]) -> Vec<Rollup> {
             rollup.event.usage = rollup.event.usage.adding(event.usage);
             rollup.event.timestamp = rollup.event.timestamp.max(event.timestamp);
         }
-        rollup.count += 1;
+        rollup.count += count;
     }
     groups.into_values().collect()
 }
@@ -93,7 +97,19 @@ pub fn prepare(cache: &TokenEventCache) -> Result<(), UsageIndexError> {
     cache
         .connection
         .pragma_update(None, "journal_mode", "WAL")?;
-    cache.connection.execute_batch(
+    let has_table = |name: &str| {
+        cache.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [name],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if has_table("usage_dirty_hours")? && !has_table("usage_dirty_days")? {
+        return Ok(());
+    }
+    let transaction =
+        Transaction::new_unchecked(&cache.connection, TransactionBehavior::Immediate)?;
+    transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS usage_hours (
             hour INTEGER PRIMARY KEY, first_at TEXT NOT NULL, last_at TEXT NOT NULL,
             devices BLOB NOT NULL, events BLOB NOT NULL, rollups BLOB NOT NULL, minutes BLOB NOT NULL
@@ -104,35 +120,97 @@ pub fn prepare(cache: &TokenEventCache) -> Result<(), UsageIndexError> {
         CREATE TABLE IF NOT EXISTS usage_snapshot (
             id INTEGER PRIMARY KEY CHECK (id = 1), metadata BLOB NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS usage_dirty_days (day INTEGER PRIMARY KEY);
-        CREATE TRIGGER IF NOT EXISTS usage_dirty_insert AFTER INSERT ON event_records BEGIN
-            INSERT OR IGNORE INTO usage_dirty_days VALUES (
-                CAST(NEW.timestamp / 86400 AS INTEGER) * 86400
-                - CASE WHEN NEW.timestamp < CAST(NEW.timestamp / 86400 AS INTEGER) * 86400
-                       THEN 86400 ELSE 0 END
-            );
-        END;
-        CREATE TRIGGER IF NOT EXISTS usage_dirty_delete AFTER DELETE ON event_records BEGIN
-            INSERT OR IGNORE INTO usage_dirty_days VALUES (
-                CAST(OLD.timestamp / 86400 AS INTEGER) * 86400
-                - CASE WHEN OLD.timestamp < CAST(OLD.timestamp / 86400 AS INTEGER) * 86400
-                       THEN 86400 ELSE 0 END
-            );
-        END;",
+        CREATE TABLE IF NOT EXISTS usage_dirty_hours (
+            hour INTEGER PRIMARY KEY, claimed INTEGER NOT NULL DEFAULT 0
+        );",
     )?;
+
+    // Unpublished mutations from an older app cannot be localized more precisely.
+    // Expand those days once, without touching the last published snapshot.
+    if has_table("usage_dirty_days")? {
+        transaction.execute_batch(
+            "DROP TRIGGER IF EXISTS usage_dirty_insert;
+             DROP TRIGGER IF EXISTS usage_dirty_delete;
+             WITH RECURSIVE offsets(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM offsets WHERE n<23)
+             INSERT OR REPLACE INTO usage_dirty_hours(hour)
+             SELECT day + n*3600 FROM usage_dirty_days CROSS JOIN offsets;
+             DROP TABLE usage_dirty_days;",
+        )?;
+    }
+    // If multiple origins carry the same logical event, changing the winning
+    // row can expose or hide a record in another hour. Check siblings by key.
+    let mark = |row| {
+        format!(
+            "INSERT INTO usage_dirty_hours(hour)
+             SELECT CAST(ts / 3600 AS INTEGER) * 3600
+                 - CASE WHEN ts < CAST(ts / 3600 AS INTEGER) * 3600 THEN 3600 ELSE 0 END
+             FROM (
+                 SELECT {row}.timestamp AS ts
+                 UNION ALL
+                 SELECT timestamp FROM event_records INDEXED BY idx_event_records_identity
+                 WHERE device_id={row}.device_id AND event_id={row}.event_id AND rowid<>{row}.rowid
+             )
+             WHERE {row}.origin_kind<>'sync_ledger' OR NOT EXISTS (
+                 SELECT 1 FROM event_records INDEXED BY idx_event_records_identity
+                 WHERE device_id={row}.device_id AND event_id={row}.event_id
+                   AND origin_kind IN ('local_log', 'hermes_database')
+             )
+             ON CONFLICT(hour) DO UPDATE SET claimed=0 WHERE claimed=1;"
+        )
+    };
+    let old = mark("OLD");
+    let new = mark("NEW");
+    transaction.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS usage_hour_insert AFTER INSERT ON event_records BEGIN
+            {new}
+        END;
+        CREATE TRIGGER IF NOT EXISTS usage_hour_delete AFTER DELETE ON event_records BEGIN
+            {old}
+        END;
+        CREATE TRIGGER IF NOT EXISTS usage_hour_update AFTER UPDATE ON event_records BEGIN
+            {old}
+            {new}
+        END;"
+    ))?;
+    transaction.commit()?;
     Ok(())
 }
 
+/// Claim the affected hours before reading the merged events. Only one publisher
+/// may run at a time. Writers reset the claim on any concurrent mutation. A crash
+/// or cancellation leaves the hour queued for the next publisher.
+pub fn dirty_hours(cache: &TokenEventCache) -> Result<BTreeSet<DateTime<Utc>>, UsageIndexError> {
+    if !cache.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage_dirty_hours)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(BTreeSet::new());
+    }
+    read_hours(
+        cache,
+        "UPDATE usage_dirty_hours SET claimed=1 RETURNING hour",
+    )
+}
+
+fn read_hours(
+    cache: &TokenEventCache,
+    sql: &str,
+) -> Result<BTreeSet<DateTime<Utc>>, UsageIndexError> {
+    let mut statement = cache.connection.prepare(sql)?;
+    let mut hours = BTreeSet::new();
+    for hour in statement.query_map([], |row| row.get::<_, i64>(0))? {
+        if let Some(time) = DateTime::from_timestamp(hour?, 0) {
+            hours.insert(time);
+        }
+    }
+    Ok(hours)
+}
+
 pub fn dirty_days(cache: &TokenEventCache) -> Result<BTreeSet<DateTime<Utc>>, UsageIndexError> {
-    let mut statement = cache
-        .connection
-        .prepare("SELECT day FROM usage_dirty_days")?;
-    let days = statement
-        .query_map([], |row| row.get::<_, i64>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(days
+    Ok(read_hours(cache, "SELECT hour FROM usage_dirty_hours")?
         .into_iter()
-        .filter_map(|day| DateTime::from_timestamp(day, 0))
+        .map(start_of_day)
         .collect())
 }
 
@@ -226,107 +304,201 @@ pub fn invalidate(cache: &TokenEventCache) -> Result<(), UsageIndexError> {
     Ok(())
 }
 
+/// Full rebuilds and legacy day replacements run with exclusive collector access.
 pub fn publish(
     cache: &TokenEventCache,
     scan: ScanResult,
     changed_days: Option<&BTreeSet<DateTime<Utc>>>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), UsageIndexError> {
+    let hours = changed_days.map(|days| {
+        days.iter()
+            .flat_map(|day| (0..24).map(move |n| *day + chrono::Duration::hours(n)))
+            .collect()
+    });
+    publish_partitions(cache, scan, hours.as_ref(), false, cancelled)
+}
+
+/// Replace the complete contents of just the claimed UTC hours, including
+/// hours that are now empty. A stale claim must never clear newer dirty work.
+pub fn publish_hours(
+    cache: &TokenEventCache,
+    scan: ScanResult,
+    hours: &BTreeSet<DateTime<Utc>>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), UsageIndexError> {
+    publish_partitions(cache, scan, Some(hours), true, cancelled)
+}
+
+fn publish_partitions(
+    cache: &TokenEventCache,
+    mut scan: ScanResult,
+    hours: Option<&BTreeSet<DateTime<Utc>>>,
+    claimed_only: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), UsageIndexError> {
     let transaction =
         Transaction::new_unchecked(&cache.connection, TransactionBehavior::Immediate)?;
-    if let Some(days) = changed_days {
-        let mut delete_hours =
-            transaction.prepare("DELETE FROM usage_hours WHERE hour >= ?1 AND hour < ?2")?;
-        let mut delete_day = transaction.prepare("DELETE FROM usage_days WHERE day = ?1")?;
-        for day in days {
-            let day = day.timestamp();
-            delete_hours.execute([day, day + DAY])?;
-            delete_day.execute([day])?;
+    let mut old_devices = BTreeMap::new();
+    let mut new_devices = BTreeMap::new();
+    if let Some(hours) = hours {
+        let mut delete =
+            transaction.prepare("DELETE FROM usage_hours WHERE hour=?1 RETURNING devices")?;
+        let mut clear = transaction
+            .prepare("DELETE FROM usage_dirty_hours WHERE hour=?1 AND (claimed=1 OR NOT ?2)")?;
+        for hour in hours {
+            if cancelled() {
+                return Err(UsageIndexError::Cancelled);
+            }
+            let hour = hour.timestamp();
+            if let Some(bytes) = delete
+                .query_row([hour], |row| row.get::<_, Vec<u8>>(0))
+                .optional()?
+            {
+                for (id, name) in serde_json::from_slice::<BTreeMap<String, String>>(&bytes)? {
+                    old_devices.entry(id).or_insert(name);
+                }
+            }
+            clear.execute(params![hour, claimed_only])?;
         }
     } else {
         transaction.execute("DELETE FROM usage_hours", [])?;
         transaction.execute("DELETE FROM usage_days", [])?;
+        transaction.execute("DELETE FROM usage_dirty_hours", [])?;
     }
-    let ScanResult { mut events, .. } = scan;
+
+    let mut events = std::mem::take(&mut scan.events);
     for event in &mut events {
         // These fields are only used during source reconciliation.
         event.id.clear();
         event.raw_file_path.clear();
     }
     {
-        let mut insert_day =
-            transaction.prepare_cached("INSERT INTO usage_days VALUES (?1, ?2)")?;
         let mut insert_hour = transaction
             .prepare_cached("INSERT INTO usage_hours VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+        for hour in events.chunk_by(|left, right| {
+            segment_start(left.timestamp, HOUR) == segment_start(right.timestamp, HOUR)
+        }) {
+            if cancelled() {
+                return Err(UsageIndexError::Cancelled);
+            }
+            let first = hour[0].timestamp;
+            let last = hour[hour.len() - 1].timestamp;
+            let start = segment_start(first, HOUR);
+            if let Some(hours) = hours
+                && !DateTime::from_timestamp(start, 0).is_some_and(|time| hours.contains(&time))
+            {
+                continue;
+            }
+            let mut devices = BTreeMap::new();
+            for event in hour {
+                devices
+                    .entry(&event.device_id)
+                    .or_insert(&event.device_name);
+            }
+            for (&id, &name) in &devices {
+                new_devices
+                    .entry(id.clone())
+                    .or_insert_with(|| name.clone());
+            }
+            let minutes = hour
+                .chunk_by(|left, right| {
+                    segment_start(left.timestamp, MINUTE) == segment_start(right.timestamp, MINUTE)
+                })
+                .flat_map(roll_up)
+                .collect::<Vec<_>>();
+            insert_hour.execute(params![
+                start,
+                first.to_rfc3339(),
+                last.to_rfc3339(),
+                serde_json::to_vec(&devices)?,
+                serde_json::to_vec(hour)?,
+                serde_json::to_vec(&roll_up(hour))?,
+                serde_json::to_vec(&minutes)?,
+            ])?;
+        }
+    }
+    if let Some(hours) = hours {
+        let days: BTreeSet<_> = hours.iter().copied().map(start_of_day).collect();
+        let mut rows = transaction.prepare(
+            "SELECT rollups FROM usage_hours WHERE hour >= ?1 AND hour < ?2 ORDER BY hour",
+        )?;
+        let mut insert_day =
+            transaction.prepare("INSERT OR REPLACE INTO usage_days VALUES (?1, ?2)")?;
+        for day in days {
+            if cancelled() {
+                return Err(UsageIndexError::Cancelled);
+            }
+            let day = day.timestamp();
+            let mut rollups = Vec::new();
+            for row in rows.query_map([day, day + DAY], |row| row.get::<_, Vec<u8>>(0))? {
+                rollups.extend(serde_json::from_slice::<Vec<Rollup>>(&row?)?);
+            }
+            if rollups.is_empty() {
+                transaction.execute("DELETE FROM usage_days WHERE day=?1", [day])?;
+            } else {
+                let daily = roll_up_weighted(rollups.iter().map(|r| (&r.event, r.count)));
+                insert_day.execute(params![day, serde_json::to_vec(&daily)?])?;
+            }
+        }
+    } else {
+        let mut insert_day =
+            transaction.prepare_cached("INSERT INTO usage_days VALUES (?1, ?2)")?;
         for day in events.chunk_by(|left, right| {
             segment_start(left.timestamp, DAY) == segment_start(right.timestamp, DAY)
         }) {
             if cancelled() {
                 return Err(UsageIndexError::Cancelled);
             }
-            if changed_days.is_some_and(|days| !days.contains(&start_of_day(day[0].timestamp))) {
-                continue;
-            }
             insert_day.execute(params![
                 segment_start(day[0].timestamp, DAY),
                 serde_json::to_vec(&roll_up(day))?
             ])?;
-            for hour in day.chunk_by(|left, right| {
-                segment_start(left.timestamp, HOUR) == segment_start(right.timestamp, HOUR)
-            }) {
-                let mut devices = BTreeMap::new();
-                for event in hour {
-                    devices
-                        .entry(&event.device_id)
-                        .or_insert(&event.device_name);
-                }
-                let minutes = hour
-                    .chunk_by(|left, right| {
-                        segment_start(left.timestamp, MINUTE)
-                            == segment_start(right.timestamp, MINUTE)
-                    })
-                    .flat_map(roll_up)
-                    .collect::<Vec<_>>();
-                let first = hour[0].timestamp;
-                let last = hour[hour.len() - 1].timestamp;
-                insert_hour.execute(params![
-                    segment_start(first, HOUR),
-                    first.to_rfc3339(),
-                    last.to_rfc3339(),
-                    serde_json::to_vec(&devices)?,
-                    serde_json::to_vec(hour)?,
-                    serde_json::to_vec(&roll_up(hour))?,
-                    serde_json::to_vec(&minutes)?,
-                ])?;
-            }
         }
     }
-    let mut metadata = ScanResult {
-        events: Vec::new(),
-        ..scan
-    };
+
+    // Most updates are appends. In that case the previous device list is still
+    // valid and we need not read device maps for the entire history.
     let mut devices = BTreeMap::new();
-    {
-        let mut statement = transaction.prepare("SELECT devices FROM usage_hours ORDER BY hour")?;
-        let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-        for row in rows {
-            for (id, name) in serde_json::from_slice::<BTreeMap<String, String>>(&row?)? {
-                devices.entry(id).or_insert(name);
+    if hours.is_some() {
+        if old_devices
+            .iter()
+            .all(|(id, name)| new_devices.get(id) == Some(name))
+            && let Some(previous) = published_status(cache)?
+            && previous.sync_devices.iter().all(|device| {
+                new_devices
+                    .get(&device.id)
+                    .is_none_or(|name| name == &device.name)
+            })
+        {
+            for device in previous.sync_devices {
+                devices.insert(device.id, device.name);
+            }
+        } else {
+            let mut statement =
+                transaction.prepare("SELECT devices FROM usage_hours ORDER BY hour")?;
+            let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+            for row in rows {
+                for (id, name) in serde_json::from_slice::<BTreeMap<String, String>>(&row?)? {
+                    devices.entry(id).or_insert(name);
+                }
             }
         }
     }
-    for device in metadata.sync_devices {
+    for (id, name) in new_devices {
+        devices.entry(id).or_insert(name);
+    }
+    for device in scan.sync_devices {
         devices.insert(device.id, device.name);
     }
-    metadata.sync_devices = devices
+    scan.sync_devices = devices
         .into_iter()
         .map(|(id, name)| TokenDeviceMetadata::new(id, name))
         .collect();
     transaction.execute(
         "INSERT OR REPLACE INTO usage_snapshot VALUES (1, ?1)",
-        [serde_json::to_vec(&metadata)?],
+        [serde_json::to_vec(&scan)?],
     )?;
-    transaction.execute("DELETE FROM usage_dirty_days", [])?;
     if cancelled() {
         return Err(UsageIndexError::Cancelled);
     }
@@ -509,6 +681,164 @@ mod tests {
         dashboard::DashboardFilters,
         models::{TokenSource, TokenUsage},
     };
+
+    #[test]
+    fn migrates_pending_days_once_and_retries_hours_modified_during_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.sqlite");
+        let cache = TokenEventCache::open_or_create(&path).unwrap();
+        cache
+            .connection
+            .execute_batch(
+                "CREATE TABLE usage_dirty_days (day INTEGER PRIMARY KEY);
+             CREATE TRIGGER usage_dirty_insert AFTER INSERT ON event_records BEGIN
+               INSERT OR IGNORE INTO usage_dirty_days VALUES (0);
+             END;
+             INSERT INTO usage_dirty_days VALUES (86400);",
+            )
+            .unwrap();
+        prepare(&cache).unwrap();
+        let dt = |t| DateTime::from_timestamp(t, 0).unwrap();
+        let migrated = dirty_hours(&cache).unwrap();
+        assert_eq!(migrated, (0..24).map(|i| dt(DAY + i * HOUR)).collect());
+        publish_hours(&cache, ScanResult::default(), &migrated, || false).unwrap();
+        prepare(&cache).unwrap();
+        assert!(dirty_hours(&cache).unwrap().is_empty());
+
+        let other = TokenEventCache::open_or_create(&path).unwrap();
+        other.connection.execute_batch(
+            "INSERT INTO event_records VALUES ('local_log','path','mac','id',-0.25,'codex',2,X'00');"
+        ).unwrap();
+        let claimed = dirty_hours(&cache).unwrap();
+        assert_eq!(claimed, BTreeSet::from([dt(-HOUR)]));
+        other
+            .connection
+            .execute("UPDATE event_records SET timestamp=3601", [])
+            .unwrap();
+        publish_hours(&cache, ScanResult::default(), &claimed, || false).unwrap();
+        let pending = dirty_hours(&cache).unwrap();
+        assert_eq!(pending, BTreeSet::from([dt(-HOUR), dt(HOUR)]));
+        assert!(matches!(
+            publish_hours(&cache, ScanResult::default(), &pending, || true),
+            Err(UsageIndexError::Cancelled)
+        ));
+        assert_eq!(dirty_hours(&cache).unwrap(), pending);
+        publish_hours(&cache, ScanResult::default(), &pending, || false).unwrap();
+        assert!(dirty_hours(&cache).unwrap().is_empty());
+
+        // Exporting an identical local event cannot change the visible usage.
+        other.connection.execute_batch(
+            "INSERT INTO event_records VALUES ('sync_ledger','a','mac','id',3601,'codex',1,X'00');
+             INSERT INTO event_records VALUES ('sync_ledger','b','mac','id',7202,'codex',1,X'00');"
+        ).unwrap();
+        assert!(dirty_hours(&cache).unwrap().is_empty());
+        other
+            .connection
+            .execute("DELETE FROM event_records WHERE origin_path='path'", [])
+            .unwrap();
+        let siblings = BTreeSet::from([dt(HOUR), dt(2 * HOUR)]);
+        assert_eq!(dirty_hours(&cache).unwrap(), siblings);
+        publish_hours(&cache, ScanResult::default(), &siblings, || false).unwrap();
+        other
+            .connection
+            .execute("DELETE FROM event_records WHERE origin_path='a'", [])
+            .unwrap();
+        assert_eq!(dirty_hours(&cache).unwrap(), siblings);
+
+        // SQLite REPLACE fires the delete trigger for the old timestamp.
+        other
+            .connection
+            .execute_batch(
+                "INSERT OR REPLACE INTO event_records VALUES
+             ('sync_ledger','b','mac','id',10803,'codex',1,X'00');",
+            )
+            .unwrap();
+        publish_hours(&cache, ScanResult::default(), &siblings, || false).unwrap();
+        assert_eq!(
+            dirty_hours(&cache).unwrap(),
+            BTreeSet::from([dt(2 * HOUR), dt(3 * HOUR)])
+        );
+    }
+
+    #[test]
+    fn hourly_publish_preserves_other_hours_and_weighted_daily_totals() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.sqlite");
+        let cache = TokenEventCache::open_or_create(&path).unwrap();
+        prepare(&cache).unwrap();
+        let dt = |t| DateTime::from_timestamp(t, 0).unwrap();
+        let event = |seconds: i64, device: &str, total| {
+            TokenEvent::new(
+                seconds.to_string(),
+                TokenSource::Codex,
+                dt(seconds),
+                device,
+                device,
+                "project",
+                "session",
+                "model",
+                TokenUsage::new(total, 0, 0, 0, 0, 0, None),
+                "path",
+            )
+        };
+        let first = ScanResult {
+            events: vec![
+                event(5, "a", 10),
+                event(6, "a", 20),
+                event(HOUR + 7, "a", 30),
+                event(2 * HOUR + 8, "b", 40),
+                event(DAY + 9, "c", 50),
+            ],
+            ..ScanResult::default()
+        };
+        publish(&cache, first, None, || false).unwrap();
+        cache
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER untouched BEFORE DELETE ON usage_hours WHEN OLD.hour IN (0, 7200)
+             BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END;",
+            )
+            .unwrap();
+        let changes = ScanResult {
+            events: vec![event(HOUR + 7, "a", 41), event(HOUR + 8, "a", 42)],
+            ..ScanResult::default()
+        };
+        publish_hours(
+            &cache,
+            changes,
+            &BTreeSet::from([dt(HOUR), dt(DAY)]),
+            || false,
+        )
+        .unwrap();
+        let bytes: Vec<u8> = cache
+            .connection
+            .query_row("SELECT rollups FROM usage_days WHERE day=0", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let daily: Vec<Rollup> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(daily.len(), 2);
+        assert_eq!(daily[0].count, 4);
+        assert_eq!(daily[0].event.usage.total, 113);
+        assert_eq!(daily[0].event.timestamp, dt(HOUR + 8));
+        assert_eq!(daily[1].count, 1);
+        assert_eq!(daily[1].event.usage.total, 40);
+        assert_eq!(
+            cache
+                .connection
+                .query_row("SELECT count(*) FROM usage_days", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            published_status(&cache).unwrap().unwrap().sync_devices,
+            vec![
+                TokenDeviceMetadata::new("a", "a"),
+                TokenDeviceMetadata::new("b", "b")
+            ]
+        );
+    }
 
     #[test]
     fn dashboard_read_recovers_after_database_lock_is_released() {

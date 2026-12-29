@@ -19,6 +19,7 @@ pub mod parser;
 pub mod scanner;
 pub mod settings;
 pub mod sync;
+pub mod sync_queue;
 pub mod sync_store;
 pub mod usage_index;
 

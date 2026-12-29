@@ -7,9 +7,10 @@ use crate::CACHE_PARSER_VERSION;
 use crate::cache::{FileSnapshot, OriginKind, TokenEventCache};
 use crate::models::{SyncFolderStatus, TokenDeviceMetadata, TokenEvent, TokenSource};
 use crate::sync::{
-    LedgerRead, SyncLedgerRecord, dataless_ledger_snapshot, read_ledger_cancelable,
-    requires_local_ledger_replacement_cancelable, safe_device_file_name,
-    verified_direct_ledger_paths, verified_ledger_snapshot, write_local_ledger_v2_cached,
+    CachedPrefix, LedgerRead, SyncLedgerRecord, VerifiedAppend, dataless_ledger_snapshot,
+    read_ledger_cancelable, read_ledger_for_cache, requires_local_ledger_replacement_cancelable,
+    safe_device_file_name, verified_direct_ledger_paths, verified_ledger_snapshot,
+    write_and_track_append,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,11 +149,43 @@ impl<'a> TokenSyncStore<'a> {
         })
     }
 
+    /// Update only the persisted cache for incremental publication. Do not
+    /// materialize the complete synchronized history after each append.
+    pub fn synchronize_cache(
+        &self,
+        local_events: &[TokenEvent],
+        replace_local_ledger: bool,
+        is_cancelled: impl FnMut() -> bool,
+    ) -> SyncFolderStatus {
+        self.synchronize_inner(
+            local_events,
+            replace_local_ledger,
+            LedgerSelection::CacheOnly,
+            is_cancelled,
+        )
+        .status
+    }
+
     pub fn synchronize(
         &self,
         local_events: &[TokenEvent],
         replace_local_ledger: bool,
         imported_after: Option<DateTime<Utc>>,
+        is_cancelled: impl FnMut() -> bool,
+    ) -> SyncOutcome {
+        self.synchronize_inner(
+            local_events,
+            replace_local_ledger,
+            LedgerSelection::Events(imported_after),
+            is_cancelled,
+        )
+    }
+
+    fn synchronize_inner(
+        &self,
+        local_events: &[TokenEvent],
+        replace_local_ledger: bool,
+        selection: LedgerSelection,
         mut is_cancelled: impl FnMut() -> bool,
     ) -> SyncOutcome {
         let path = self.folder.to_string_lossy().into_owned();
@@ -179,14 +212,12 @@ impl<'a> TokenSyncStore<'a> {
             };
         }
 
-        let mut cache_usable = true;
-        match self.write_local_ledger(
-            local_events,
-            replace_local_ledger,
-            &mut cache_usable,
-            &mut is_cancelled,
-        ) {
-            Ok(count) => status.exported_event_count = count,
+        let mut append = None;
+        match self.write_local_ledger(local_events, replace_local_ledger, &mut is_cancelled) {
+            Ok((count, verified)) => {
+                status.exported_event_count = count;
+                append = verified.map(|stamp| (self.local_ledger_path(), stamp));
+            }
             Err(error) => status.export_error = Some(error.to_string()),
         }
         if is_cancelled() {
@@ -198,12 +229,13 @@ impl<'a> TokenSyncStore<'a> {
 
         let read = read_device_ledgers(
             &self.folder,
-            cache_usable.then_some(self.cache).flatten(),
-            imported_after,
+            self.cache,
+            selection,
+            append.as_ref(),
             &mut is_cancelled,
         );
         status.device_file_count = read.device_file_count;
-        status.imported_event_count = read.events.len();
+        status.imported_event_count = read.cached_count.unwrap_or(read.events.len());
         status.parse_error_count = read.parse_error_count;
         SyncOutcome {
             events: read.events,
@@ -215,16 +247,15 @@ impl<'a> TokenSyncStore<'a> {
         &self,
         events: &[TokenEvent],
         replace_local_ledger: bool,
-        cache_usable: &mut bool,
         is_cancelled: &mut impl FnMut() -> bool,
-    ) -> Result<usize, crate::sync::SyncError> {
+    ) -> Result<(usize, Option<VerifiedAppend>), crate::sync::SyncError> {
         let mut records = Vec::with_capacity(events.len());
         for event in events
             .iter()
             .filter(|event| event.device_id == self.local_device.id)
         {
             if is_cancelled() {
-                return Ok(0);
+                return Ok((0, None));
             }
             let mut record = SyncLedgerRecord::v2(
                 self.local_device.id.clone(),
@@ -240,81 +271,52 @@ impl<'a> TokenSyncStore<'a> {
             record.account_id.clone_from(&event.account_id);
             records.push(record);
         }
-        if is_cancelled() {
-            return Ok(0);
+        if is_cancelled() || records.is_empty() {
+            return Ok((0, None));
         }
-
         let path = self.local_ledger_path();
-        if records.is_empty() {
-            if let Some(cache) = self.cache
-                && path.try_exists()?
-                && cached_v2_snapshot(cache, &path).is_none()
-            {
-                self.invalidate_local_cache(&path, cache_usable)?;
+        let hint = if let Some(cache) = self.cache
+            && !replace_local_ledger
+            && path.try_exists()?
+        {
+            if cached_v2_snapshot(cache, &path).is_none() {
+                // A cloud provider may replace our file with byte-identical
+                // data. Reconcile before looking up the keys for this append.
+                reconcile_cached_ledger(&path, cache, None, is_cancelled)?;
             }
-            return Ok(0);
-        }
-        let cache_hint = self
-            .cache
-            .and_then(|cache| cached_writer_hint(cache, &path, &records));
-        let invalidate_cache = replace_local_ledger || cache_hint.is_none();
-        let count = write_local_ledger_v2_cached(
-            &path,
-            records,
-            replace_local_ledger,
-            cache_hint,
-            &mut *is_cancelled,
-        )?;
-        if count == 0 && is_cancelled() {
-            return Ok(0);
-        }
-        if invalidate_cache {
-            self.invalidate_local_cache(&path, cache_usable)?;
-        }
-        Ok(count)
-    }
-
-    fn invalidate_local_cache(
-        &self,
-        path: &Path,
-        cache_usable: &mut bool,
-    ) -> Result<(), crate::sync::SyncError> {
-        if let Some(cache) = self.cache {
-            let result = file_snapshot(path)
-                .map(|snapshot| snapshot.path)
-                .map_err(|error| error.to_string())
-                .and_then(|origin_path| {
-                    cache
-                        .remove_sync_origin(&origin_path)
-                        .map_err(|error| error.to_string())
-                });
-            if let Err(error) = result {
-                *cache_usable = false;
-                return Err(crate::sync::SyncError::Io(std::io::Error::other(error)));
-            }
-        }
-        Ok(())
+            cached_writer_hint(cache, &path, &records)
+        } else {
+            None
+        };
+        write_and_track_append(&path, records, replace_local_ledger, hint, is_cancelled)
     }
 
     pub fn local_ledger_needs_full_export(
         &self,
         mut is_cancelled: impl FnMut() -> bool,
     ) -> Result<bool, crate::sync::SyncError> {
+        if is_cancelled() {
+            return Err(crate::sync::SyncError::Cancelled);
+        }
         let path = self.local_ledger_path();
         if !path.try_exists()? {
             return Ok(true);
         }
         if let Some(cache) = self.cache {
-            let (snapshot, _) = cache_file_snapshot(&path)?;
-            if cache
+            let (snapshot, dataless) = cache_file_snapshot(&path)?;
+            let origin = cache
                 .origin_file(OriginKind::SyncLedger, &snapshot.path)
-                .ok()
-                .flatten()
-                .is_none_or(|origin| origin.parser_version != CACHE_PARSER_VERSION)
-            {
+                .map_err(std::io::Error::other)?;
+            if origin.is_some_and(|origin| origin.parser_version != CACHE_PARSER_VERSION) {
                 return Ok(true);
             }
-            if cached_v2_snapshot(cache, &path).is_some() {
+            if dataless {
+                return Err(std::io::Error::other("Local sync ledger is not downloaded.").into());
+            }
+            // A missing SQLite origin can mean a new cache with a populated
+            // cloud ledger. Import v2 history before offering local events.
+            let (usable, _, _, _) = reconcile_cached_ledger(&path, cache, None, &mut is_cancelled)?;
+            if usable && cached_v2_snapshot(cache, &path).is_some() {
                 return Ok(false);
             }
         }
@@ -360,8 +362,14 @@ fn has_local_details(event: &TokenEvent) -> bool {
     !event.raw_file_path.starts_with("sync://")
 }
 
+enum LedgerSelection {
+    Events(Option<DateTime<Utc>>),
+    CacheOnly,
+}
+
 #[derive(Default)]
 struct DeviceLedgerRead {
+    cached_count: Option<usize>,
     events: Vec<TokenEvent>,
     device_file_count: usize,
     parse_error_count: usize,
@@ -370,7 +378,8 @@ struct DeviceLedgerRead {
 fn read_device_ledgers(
     folder: &Path,
     cache: Option<&TokenEventCache>,
-    imported_after: Option<DateTime<Utc>>,
+    selection: LedgerSelection,
+    append: Option<&(PathBuf, VerifiedAppend)>,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> DeviceLedgerRead {
     let paths = match verified_direct_ledger_paths(&folder.join("devices")) {
@@ -393,7 +402,11 @@ fn read_device_ledgers(
             break;
         }
         read.device_file_count += 1;
-        match cache.map(|cache| reconcile_cached_ledger(path, cache, is_cancelled)) {
+        let verified_append = append
+            .filter(|(own, _)| own == path)
+            .map(|(_, stamp)| stamp);
+        match cache.map(|cache| reconcile_cached_ledger(path, cache, verified_append, is_cancelled))
+        {
             Some(Ok((usable, parse_error_count, cache_path, ledger))) => {
                 cache_complete &= usable;
                 read.parse_error_count += parse_error_count;
@@ -420,6 +433,25 @@ fn read_device_ledgers(
     {
         cache_complete = false;
     }
+    let imported_after = match selection {
+        LedgerSelection::Events(after) => after,
+        LedgerSelection::CacheOnly if cache.is_none() => None,
+        LedgerSelection::CacheOnly => {
+            if !cache_complete && read.parse_error_count == 0 {
+                read.parse_error_count += 1;
+            }
+            let mut count = 0;
+            for path in keeping {
+                match cache.unwrap().origin_file(OriginKind::SyncLedger, &path) {
+                    Ok(Some(file)) => count += file.event_count.max(0) as usize,
+                    _ if read.parse_error_count == 0 => read.parse_error_count += 1,
+                    _ => {}
+                }
+            }
+            read.cached_count = Some(count);
+            return read;
+        }
+    };
     if completed && cache_complete {
         match cache
             .unwrap()
@@ -439,90 +471,40 @@ fn read_device_ledgers(
 fn reconcile_cached_ledger(
     path: &Path,
     cache: &TokenEventCache,
+    append: Option<&VerifiedAppend>,
     is_cancelled: &mut impl FnMut() -> bool,
 ) -> Result<(bool, usize, String, Option<LedgerRead>), crate::sync::SyncError> {
     let (current, dataless) = cache_file_snapshot(path)?;
     let cache_path = current.path.clone();
-    if let Ok(Some(origin)) = cache.origin_file(OriginKind::SyncLedger, &cache_path)
-        && origin.parser_version == CACHE_PARSER_VERSION
+    let origin = cache
+        .origin_file(OriginKind::SyncLedger, &cache_path)
+        .ok()
+        .flatten()
+        .filter(|origin| origin.parser_version == CACHE_PARSER_VERSION && !origin.parse_error);
+    if let Some(origin) = &origin
+        && origin_identity_matches(origin.device_id.as_deref(), &current)
+        && origin.file_size == current.size
+        && (origin.modified_at - current.modified_at).abs() < 0.000_001
     {
-        let identity_matches = origin_identity_matches(origin.device_id.as_deref(), &current);
-        if identity_matches
-            && origin.file_size == current.size
-            && (origin.modified_at - current.modified_at).abs() < 0.000_001
-        {
-            return Ok((
-                !origin.parse_error,
-                usize::from(origin.parse_error),
-                cache_path,
-                None,
-            ));
-        }
-        if dataless
-            && identity_matches
-            && origin.file_size <= current.size
-            && current.modified_at + 0.000_001 >= origin.modified_at
-        {
-            return Ok((true, 1, cache_path, None));
-        }
-        if identity_matches
-            && origin
-                .device_id
-                .as_deref()
-                .is_some_and(|marker| marker.starts_with("v2:"))
-            && current.size > origin.file_size
-            && current.modified_at + 0.000_001 >= origin.modified_at
-            && let Ok(tail) =
-                read_ledger_cancelable(path, origin.file_size as u64, &mut *is_cancelled)
-            && tail.file_identity.as_deref() == current.device_id.as_deref()
-        {
-            if is_cancelled() {
-                return Err(crate::sync::SyncError::Cancelled);
-            }
-            let tail_is_v2 = tail
-                .records
-                .iter()
-                .all(|record| record.schema_version == crate::SYNC_SCHEMA_VERSION);
-            let parse_error_count = tail.parse_error_count;
-            let snapshot = read_snapshot(&cache_path, &tail, tail_is_v2);
-            let tail_events = tail
-                .records
-                .into_iter()
-                .map(record_event)
-                .collect::<Vec<_>>();
-            let candidates = tail_events
-                .iter()
-                .map(|event| (event.device_id.clone(), event.id.clone()))
-                .collect::<Vec<_>>();
-            let Ok(existing) = cache.existing_sync_event_keys(&cache_path, &candidates) else {
-                return Ok((false, 0, cache_path, None));
-            };
-            let new_events = tail_events
-                .into_iter()
-                .filter(|event| !existing.contains(&(event.device_id.clone(), event.id.clone())))
-                .collect::<Vec<_>>();
-            if origin.parse_error || parse_error_count != 0 {
-                return Ok((
-                    false,
-                    usize::from(origin.parse_error) + parse_error_count,
-                    cache_path,
-                    None,
-                ));
-            }
-            let usable = snapshot
-                .is_some_and(|snapshot| cache.append_sync_events(&snapshot, &new_events).is_ok());
-            return Ok((usable, 0, cache_path, None));
-        }
+        return Ok((true, 0, cache_path, None));
     }
-
+    // A dataless placeholder cannot prove replacement or deletion. Preserve
+    // the last good cache and report the incomplete import instead.
     if dataless {
-        cache.remove_sync_origin(&cache_path).map_err(|error| {
-            crate::sync::SyncError::Io(std::io::Error::other(error.to_string()))
-        })?;
-        return Ok((true, 1, cache_path, None));
+        return Ok((false, 1, cache_path, None));
     }
 
-    let ledger = read_ledger_cancelable(path, 0, &mut *is_cancelled)?;
+    let prefix = origin.as_ref().and_then(|origin| {
+        let marker = origin.device_id.as_deref()?.strip_prefix("v2:")?;
+        let (_, fingerprints) = marker.split_once("#sha256:")?;
+        Some(CachedPrefix {
+            size: origin.file_size.try_into().ok()?,
+            fingerprints,
+            append: append
+                .filter(|_| origin_identity_matches(origin.device_id.as_deref(), &current)),
+        })
+    });
+    let (ledger, fingerprints, delta) = read_ledger_for_cache(path, prefix, &mut *is_cancelled)?;
     if is_cancelled() {
         return Err(crate::sync::SyncError::Cancelled);
     }
@@ -531,17 +513,29 @@ fn reconcile_cached_ledger(
         .iter()
         .all(|record| record.schema_version == crate::SYNC_SCHEMA_VERSION);
     if ledger.parse_error_count != 0 {
-        return Ok((false, ledger.parse_error_count, cache_path, Some(ledger)));
+        // A tail alone is not a complete fallback for the uncached reader.
+        return Ok((
+            false,
+            ledger.parse_error_count,
+            cache_path,
+            (!delta).then_some(ledger),
+        ));
     }
+    let Some(snapshot) = read_snapshot(&cache_path, &ledger, is_v2, &fingerprints) else {
+        return Ok((false, 0, cache_path, (!delta).then_some(ledger)));
+    };
     let events = ledger
         .records
-        .iter()
-        .cloned()
+        .into_iter()
         .map(record_event)
         .collect::<Vec<_>>();
-    let usable = read_snapshot(&cache_path, &ledger, is_v2)
-        .is_some_and(|snapshot| cache.replace_sync_events(&snapshot, &events).is_ok());
-    Ok((usable, 0, cache_path, (!usable).then_some(ledger)))
+    let usable = if delta {
+        cache.append_sync_events(&snapshot, &events)
+    } else {
+        cache.replace_sync_events(&snapshot, &events)
+    }
+    .is_ok();
+    Ok((usable, 0, cache_path, None))
 }
 
 fn read_ledgers_uncached(
@@ -669,6 +663,7 @@ fn read_snapshot(
     cache_path: &str,
     read: &crate::sync::LedgerRead,
     is_v2: bool,
+    fingerprints: &str,
 ) -> Option<FileSnapshot> {
     Some(FileSnapshot {
         path: cache_path.to_owned(),
@@ -679,23 +674,27 @@ fn read_snapshot(
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_secs_f64(),
-        device_id: read
-            .file_identity
-            .as_ref()
-            .map(|identity| format!("{}:{identity}", if is_v2 { "v2" } else { "legacy" })),
+        device_id: read.file_identity.as_ref().map(|identity| {
+            format!(
+                "{}:{identity}#sha256:{fingerprints}",
+                if is_v2 { "v2" } else { "legacy" }
+            )
+        }),
     })
 }
 
 fn origin_identity_matches(marker: Option<&str>, snapshot: &FileSnapshot) -> bool {
     marker
         .and_then(|marker| marker.split_once(':'))
+        .map(|(_, marker)| marker.split('#').next().unwrap_or_default())
         .zip(snapshot.device_id.as_deref())
-        .is_some_and(|((_, cached), current)| cached == current)
+        .is_some_and(|(cached, current)| cached == current)
 }
 
 fn v2_origin_identity_matches(marker: Option<&str>, snapshot: &FileSnapshot) -> bool {
     marker
         .and_then(|marker| marker.strip_prefix("v2:"))
+        .map(|marker| marker.split('#').next().unwrap_or_default())
         .zip(snapshot.device_id.as_deref())
         .is_some_and(|(cached, current)| cached == current)
 }
@@ -1144,6 +1143,213 @@ mod tests {
     }
 
     #[test]
+    fn cold_cache_imports_archived_v2_events_before_appending_new_local_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let sync = directory.path().join("sync");
+        fs::create_dir(&sync).unwrap();
+        let cache =
+            TokenEventCache::open_or_create(&directory.path().join("cache.sqlite")).unwrap();
+        let writer = store(&sync, "mac").with_cache(&cache);
+        let path = writer.local_ledger_path();
+        assert!(writer.local_ledger_needs_full_export(|| false).unwrap());
+        rewrite_local_ledger_v2(&path, [ledger_record("mac", "archived", 1)]).unwrap();
+        assert!(matches!(
+            writer.local_ledger_needs_full_export(|| true),
+            Err(crate::sync::SyncError::Cancelled)
+        ));
+        assert!(!writer.local_ledger_needs_full_export(|| false).unwrap());
+        let status = writer.synchronize_cache(
+            &[event("mac", "new-local", 3, "/new-local.jsonl")],
+            false,
+            || false,
+        );
+        assert_eq!(status.imported_event_count, 2);
+        assert_eq!(status.exported_event_count, 1);
+        assert_eq!(
+            read_ledger(&path, None).unwrap().records[0].event_id,
+            "archived"
+        );
+        fs::remove_file(path).unwrap();
+        assert!(writer.local_ledger_needs_full_export(|| false).unwrap());
+    }
+
+    #[test]
+    fn cloud_copy_and_append_parse_only_new_records_and_keep_unchanged_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let sync = directory.path().join("sync");
+        fs::create_dir(&sync).unwrap();
+        let cache =
+            TokenEventCache::open_or_create(&directory.path().join("cache.sqlite")).unwrap();
+        let writer = store(&sync, "mac").with_cache(&cache);
+        let path = writer.local_ledger_path();
+        let mut records = (0..256)
+            .map(|i| ledger_record("mac", &format!("id-{i}"), 1))
+            .collect::<Vec<_>>();
+        rewrite_local_ledger_v2(&path, records.clone()).unwrap();
+        assert_eq!(
+            writer
+                .synchronize_cache(&[], false, || false)
+                .imported_event_count,
+            256
+        );
+        cache
+            .connection
+            .execute_batch(
+                "CREATE TEMP TABLE changes(id TEXT);
+             CREATE TEMP TRIGGER record_inserts AFTER INSERT ON event_records BEGIN
+               INSERT INTO changes VALUES (NEW.event_id);
+             END;
+             CREATE TEMP TRIGGER record_deletes AFTER DELETE ON event_records BEGIN
+               INSERT INTO changes VALUES (OLD.event_id);
+             END;",
+            )
+            .unwrap();
+        // The parser checks for cancellation on every record. A full JSON scan
+        // would exceed this bound, even if it later diffed all rows correctly.
+        let mut checks = 0;
+        let mut cancelled = || {
+            checks += 1;
+            checks > 100
+        };
+        rewrite_local_ledger_v2(&path, records.clone()).unwrap();
+        assert!(writer.cached_outcome(None).is_none());
+        assert!(
+            !writer
+                .local_ledger_needs_full_export(&mut cancelled)
+                .unwrap()
+        );
+        assert_eq!(writer.cached_outcome(None).unwrap().events.len(), 256);
+
+        records.push(ledger_record("mac", "from-cloud", 2));
+        rewrite_local_ledger_v2(&path, records).unwrap();
+        assert!(
+            !writer
+                .local_ledger_needs_full_export(&mut cancelled)
+                .unwrap()
+        );
+        let status = writer.synchronize_cache(
+            &[event("mac", "new-local", 3, "/new-local.jsonl")],
+            false,
+            &mut cancelled,
+        );
+        assert_eq!(status.parse_error_count, 0);
+        assert_eq!(status.export_error, None);
+        assert_eq!(status.exported_event_count, 1);
+        assert_eq!(status.imported_event_count, 258);
+        let changes = cache
+            .connection
+            .prepare("SELECT id FROM changes ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(changes, ["from-cloud", "new-local"]);
+    }
+
+    #[test]
+    fn replacing_a_year_of_history_and_adding_733_events_dirties_only_the_new_hour() {
+        use crate::{models::ScanResult, usage_index};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("sync");
+        fs::create_dir(&folder).unwrap();
+        let cache = TokenEventCache::open_or_create(&dir.path().join("test.sqlite")).unwrap();
+        usage_index::prepare(&cache).unwrap();
+        let reader = store(&folder, "local").with_cache(&cache);
+        let path = folder.join("devices/peer.jsonl");
+        let mut records: Vec<_> = (0..357)
+            .map(|day| {
+                let mut record = ledger_record("peer", &format!("old-{day}"), 1);
+                record.timestamp += chrono::Duration::days(day);
+                record
+            })
+            .collect();
+        rewrite_local_ledger_v2(&path, records.clone()).unwrap();
+        let initial = reader.synchronize(&[], false, None, || false);
+        assert_eq!(usage_index::dirty_days(&cache).unwrap().len(), 357);
+        usage_index::publish(
+            &cache,
+            ScanResult {
+                events: initial.events,
+                ..Default::default()
+            },
+            None,
+            || false,
+        )
+        .unwrap();
+
+        rewrite_local_ledger_v2(&path, records.clone()).unwrap();
+        assert_eq!(
+            reader
+                .synchronize_cache(&[], false, || false)
+                .imported_event_count,
+            357
+        );
+        assert!(usage_index::dirty_hours(&cache).unwrap().is_empty());
+
+        let hour = Utc.with_ymd_and_hms(2026, 12, 29, 6, 0, 0).unwrap();
+        records.extend((0..733).map(|i| {
+            let mut record = ledger_record("peer", &format!("new-{i}"), 1);
+            record.timestamp = hour + chrono::Duration::seconds(i);
+            record
+        }));
+        rewrite_local_ledger_v2(&path, records).unwrap();
+        let status = reader.synchronize_cache(&[], false, || false);
+        assert_eq!(status.imported_event_count, 357 + 733);
+        let hours = usage_index::dirty_hours(&cache).unwrap();
+        assert_eq!(hours, [hour].into());
+        let events = cache
+            .events_in_hours(&hours, Some(&folder.canonicalize().unwrap()))
+            .unwrap();
+        assert_eq!(events.len(), 733);
+        usage_index::publish_hours(
+            &cache,
+            ScanResult {
+                events,
+                ..Default::default()
+            },
+            &hours,
+            || false,
+        )
+        .unwrap();
+        let days: i64 = cache
+            .connection
+            .query_row("SELECT COUNT(*) FROM usage_days", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(days, 358);
+        assert!(usage_index::dirty_hours(&cache).unwrap().is_empty());
+    }
+
+    #[test]
+    fn edited_same_inode_with_a_valid_tail_must_reconcile_the_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let sync = directory.path().join("sync");
+        let path = sync.join("devices/remote.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let cache =
+            TokenEventCache::open_or_create(&directory.path().join("cache.sqlite")).unwrap();
+        let store = store(&sync, "reader").with_cache(&cache);
+        let old = ledger_record("remote", "old", 1);
+        let new = ledger_record("remote", "new", 1);
+        let extra = ledger_record("remote", "extra", 2);
+        let line =
+            |record: &SyncLedgerRecord| format!("{}\n", serde_json::to_string(record).unwrap());
+        assert_eq!(line(&old).len(), line(&new).len());
+        fs::write(&path, line(&old)).unwrap();
+        store.synchronize_cache(&[], false, || false);
+        let identity = file_snapshot(&path).unwrap().device_id;
+        fs::write(&path, line(&new) + &line(&extra)).unwrap();
+        assert_eq!(file_snapshot(&path).unwrap().device_id, identity);
+        let status = store.synchronize_cache(&[], false, || false);
+        assert_eq!(status.imported_event_count, 2);
+        let events = store.cached_outcome(None).unwrap().events;
+        assert_eq!(
+            events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["new", "extra"]
+        );
+    }
+
+    #[test]
     fn atomic_growth_replacement_never_reuses_the_old_cached_prefix() {
         let directory = tempfile::tempdir().unwrap();
         let sync = directory.path().join("sync");
@@ -1294,7 +1500,7 @@ mod tests {
         writeln!(file).unwrap();
         let checks = Cell::new(0);
         assert!(matches!(
-            reconcile_cached_ledger(&first, &cache, &mut || {
+            reconcile_cached_ledger(&first, &cache, None, &mut || {
                 checks.set(checks.get() + 1);
                 checks.get() >= 2
             }),
@@ -1340,15 +1546,21 @@ mod tests {
         .unwrap();
         let checks = Cell::new(0);
 
-        let read = read_device_ledgers(&sync, Some(&cache), None, &mut || {
-            checks.set(checks.get() + 1);
-            checks.get() >= 8
-        });
+        let read = read_device_ledgers(
+            &sync,
+            Some(&cache),
+            LedgerSelection::Events(None),
+            None,
+            &mut || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 9
+            },
+        );
 
         assert_eq!(read.parse_error_count, 1);
         assert_eq!(read.events.len(), 1);
         assert_eq!(read.events[0].id, "visible");
-        assert!(checks.get() < 8);
+        assert!(checks.get() < 9);
     }
 
     #[cfg(unix)]
@@ -1381,7 +1593,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_writer_or_cache_invalidation_never_serves_a_stale_local_prefix() {
+    fn failed_writer_or_cache_refresh_never_serves_a_stale_local_prefix() {
         let directory = tempfile::tempdir().unwrap();
         let sync = directory.path().join("sync");
         fs::create_dir(&sync).unwrap();
@@ -1405,18 +1617,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let checks = Cell::new(0);
-        let mut cache_usable = true;
         let cancelled = writer.write_local_ledger(
             &[event("mac-a", "cancelled", 2, "/cancelled.jsonl")],
             true,
-            &mut cache_usable,
             &mut || {
                 checks.set(checks.get() + 1);
                 checks.get() >= 3
             },
         );
         assert!(matches!(cancelled, Err(crate::sync::SyncError::Cancelled)));
-        assert!(cache_usable);
         assert_eq!(
             cache
                 .origin_file(OriginKind::SyncLedger, &origin_path)
@@ -1427,14 +1636,18 @@ mod tests {
 
         let blocker = rusqlite::Connection::open(&cache_db_path).unwrap();
         blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let failed = writer.write_local_ledger(
+        let failed = writer.synchronize_cache(
             &[event("mac-a", "replacement", 2, "/replacement.jsonl")],
             true,
-            &mut cache_usable,
-            &mut || false,
+            || false,
         );
-        assert!(failed.is_err());
-        assert!(!cache_usable);
+        assert!(failed.parse_error_count > 0);
+        assert_eq!(
+            cache
+                .origin_file(OriginKind::SyncLedger, &origin_path)
+                .unwrap(),
+            Some(last_good.clone())
+        );
         assert!(writer.cached_outcome(None).is_none());
         blocker.execute_batch("ROLLBACK").unwrap();
         assert_eq!(

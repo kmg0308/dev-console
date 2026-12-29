@@ -44,6 +44,7 @@ pub enum DashboardAccountState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DashboardSnapshot {
     pub generated_at: DateTime<Utc>,
+    pub scanned_at: Option<DateTime<Utc>>,
     pub selection: DashboardSelection,
     pub effective_bucket: String,
     pub event_count: usize,
@@ -333,6 +334,7 @@ where
 
     Ok(DashboardSnapshot {
         generated_at: now,
+        scanned_at: Some(scan.scanned_at),
         selection: DashboardSelection {
             source: request.source,
             range: request.range.clone(),
@@ -653,6 +655,7 @@ impl From<&CodexRateLimitWindow> for DashboardRateLimitWindow {
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSnapshotDto {
     pub generated_at: DateTime<Utc>,
+    pub scanned_at: Option<DateTime<Utc>>,
     pub selection: DashboardSelection,
     pub effective_bucket: String,
     pub event_count: usize,
@@ -715,6 +718,7 @@ impl From<DashboardSnapshot> for DashboardSnapshotDto {
     fn from(snapshot: DashboardSnapshot) -> Self {
         Self {
             generated_at: snapshot.generated_at,
+            scanned_at: snapshot.scanned_at,
             selection: snapshot.selection,
             effective_bucket: snapshot.effective_bucket,
             event_count: snapshot.event_count,
@@ -991,6 +995,7 @@ mod tests {
     fn wire_usage_keeps_i64_max_exact() {
         let snapshot = DashboardSnapshot {
             generated_at: at(12, 0),
+            scanned_at: None,
             selection: DashboardSelection {
                 source: TokenSource::All,
                 range: "All".into(),

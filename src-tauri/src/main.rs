@@ -284,6 +284,8 @@ fn main() {
         #[cfg(feature = "token-meter")]
         token_meter::token_meter_collect_usage,
         #[cfg(feature = "token-meter")]
+        token_meter::token_meter_sync_usage,
+        #[cfg(feature = "token-meter")]
         token_meter::token_meter_background_enabled,
         #[cfg(feature = "token-meter")]
         token_meter::token_meter_set_background,
