@@ -104,6 +104,7 @@ type DashboardSelection = {
 
 export type DashboardSnapshot = {
   generatedAt: Timestamp;
+  scannedAt?: Timestamp | null;
   selection: DashboardSelection;
   effectiveBucket?: string;
   eventCount: number;
@@ -198,6 +199,7 @@ const BUCKETS = [
 const exactTokens = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 const integer = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const clockTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const shortTime = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
 function asDate(value: Timestamp) {
@@ -328,6 +330,10 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const [reload, setReload] = useState(0);
   const [advancedAccountActions, setAdvancedAccountActions] = useState<HTMLDivElement | null>(null);
   const [collecting, setCollecting] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string>();
+  const [syncRevision, setSyncRevision] = useState(0);
+  const syncInFlight = useRef(false);
   const collectionInFlight = useRef(false);
   const collectionPending = useRef(false);
   const [backgroundEnabled, setBackgroundEnabled] = useState<boolean>();
@@ -362,6 +368,24 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const [sourcePaths, setSourcePaths] = useState<SourcePaths>(() => Object.fromEntries(sourceKeys.map((key) => [key, ""])) as SourcePaths);
   const sourcePathsDirty = useRef(false);
   const [action, setAction] = useState<ActionState>({ kind: "idle" });
+  const syncUsage = useCallback(async () => {
+    if (syncInFlight.current) return;
+    syncInFlight.current = true;
+    setSyncing(true);
+    setSyncError(undefined);
+    try {
+      if (await invoke<boolean>("token_meter_sync_usage")) {
+        setSyncRevision((value) => value + 1);
+      }
+    } catch (reason) {
+      const message = errorMessage(reason);
+      if (message !== "TokenMeter refresh was cancelled.") setSyncError(message);
+    } finally {
+      syncInFlight.current = false;
+      setSyncing(false);
+    }
+  }, []);
+
   const refreshDashboard = useCallback(async function collect() {
     if (collectionInFlight.current) {
       collectionPending.current = true;
@@ -371,8 +395,11 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
     setCollecting(true);
     setCollectionError(undefined);
     try {
-      await invoke<boolean>("token_meter_collect_usage");
+      const collected = await invoke<boolean>("token_meter_collect_usage");
       setReload((value) => value + 1);
+      // Sync is independently single-flight. A slow cloud provider must never
+      // hold the next local refresh or the manual refresh button.
+      if (collected) void syncUsage();
     } catch (reason) {
       const message = errorMessage(reason);
       if (message !== "TokenMeter refresh was cancelled.") setCollectionError(message);
@@ -384,7 +411,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         void collect();
       }
     }
-  }, []);
+  }, [syncUsage]);
 
   useEffect(() => {
     let stale = false;
@@ -436,7 +463,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
       stale = true;
       window.clearTimeout(retry);
     };
-  }, [source, range, bucket, project, model, device, reload]);
+  }, [source, range, bucket, project, model, device, reload, syncRevision]);
 
   const hasSnapshot = snapshot !== undefined;
   useEffect(() => {
@@ -574,7 +601,8 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   }
 
   const previous = snapshot.previousTotal.total;
-  const refreshError = loadError ?? collectionError;
+  const refreshError = loadError ?? collectionError ?? (snapshot.settings.syncFolderPath && syncError ? `Sync failed — ${syncError}` : undefined);
+  const syncFailed = Boolean(syncError || snapshot.syncStatus.exportError || snapshot.syncStatus.parseErrorCount || (snapshot.syncStatus.path && !snapshot.syncStatus.exists));
   const change = snapshot.changePercent;
   const chartMaximum = niceMaximum(Math.max(1, ...snapshot.buckets.map((item) => tokenNumber(item.usage.total))));
   const selectedBucket = visibleBucket == null ? undefined : snapshot.buckets[visibleBucket];
@@ -597,7 +625,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
   const geometry = chartGeometry(snapshot.buckets);
   const syncPanel = (
     <div className="tm-card tm-sync">
-      <SyncSummary status={snapshot.syncStatus} />
+      <SyncSummary status={snapshot.syncStatus} syncing={syncing} />
       <div className="tm-actions">
         {snapshot.settings.icloudSyncFolderPath && <button className="tm-button" type="button" disabled={action.kind === "working"} onClick={() => void saveSyncFolder(snapshot.settings.icloudSyncFolderPath!, false)}><Cloud weight="bold" />Use iCloud Drive</button>}
         <button className="tm-button" type="button" disabled={action.kind === "working"} onClick={() => void chooseSyncFolder()}><Folder weight="bold" />{snapshot.settings.syncFolderPath ? "Change" : "Choose Folder"}</button>
@@ -627,7 +655,21 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
       <section className="tm-card tm-summary" aria-labelledby="tm-summary-title">
         <div className="tm-section-heading">
           <div className="tm-summary-context"><span className="tm-compact-pill"><Clock weight="bold" />{range}</span>{snapshot.settings.syncFolderPath && <label className="tm-select-control"><Monitor weight="bold" /><span className="tm-sr-only">Device</span><select value={device} onChange={(event) => setDevice(event.target.value)}><option value="">All Devices</option>{snapshot.filterOptions.devices.map((value) => <option value={value.id} key={value.id}>{value.name}</option>)}</select><CaretDown className="tm-select-chevron" weight="bold" /></label>}</div>
-          <div className="tm-summary-actions"><button className={`tm-icon-button tm-compact-icon${exact ? " selected" : ""}`} type="button" aria-label="Show exact token counts with separators" aria-pressed={exact} onClick={() => void saveExactNumbers(!exact)}><NumberCircleZero weight={exact ? "fill" : "bold"} /></button>{(collecting || waitingForDatabase) && <span className="tm-scanning" role="status"><ArrowsClockwise className="tm-spin" weight="bold" />{waitingForDatabase ? "Waiting for database" : "Scanning"}</span>}</div>
+          <div className="tm-summary-actions">
+            <button className={`tm-icon-button tm-compact-icon${exact ? " selected" : ""}`} type="button" aria-label="Show exact token counts with separators" aria-pressed={exact} onClick={() => void saveExactNumbers(!exact)}><NumberCircleZero weight={exact ? "fill" : "bold"} /></button>
+            <div className="tm-freshness" role="status">
+              <span className="tm-scanning" title={snapshot.scannedAt ? formatDate(snapshot.scannedAt) : undefined}>
+                {(collecting || waitingForDatabase) && <ArrowsClockwise className="tm-spin" weight="bold" />}
+                {waitingForDatabase ? "Waiting for database" : collecting ? "Scanning locally" : snapshot.scannedAt ? `Local ${clockTime.format(asDate(snapshot.scannedAt))}` : "Local pending"}
+              </span>
+              {snapshot.settings.syncFolderPath && (
+                <span className={`tm-scanning${!syncing && syncFailed ? " tm-warning" : ""}`} title={snapshot.syncStatus.lastSyncedAt ? `Last successful sync · ${formatDate(snapshot.syncStatus.lastSyncedAt)}` : undefined}>
+                  {syncing && <ArrowsClockwise className="tm-spin" weight="bold" />}
+                  {syncing ? "Syncing" : syncFailed ? "Sync delayed" : snapshot.syncStatus.lastSyncedAt ? `Synced ${clockTime.format(asDate(snapshot.syncStatus.lastSyncedAt))}` : "Sync pending"}
+                </span>
+              )}
+            </div>
+          </div>
         </div>
         <p className={`tm-total${exact ? " exact" : ""}`} id="tm-summary-title">{formatTokens(snapshot.total.total, exact)} <span>tokens</span></p>
         <dl className="tm-metrics tm-overflow-row" tabIndex={0}>
@@ -717,7 +759,7 @@ export function TokenMeter({ update }: { update?: TokenMeterUpdate }) {
         {action.scope === "sources" && <div className={`tm-notice${action.kind === "error" ? " tm-error" : ""}`} role={action.kind === "error" ? "alert" : "status"}>{action.message}</div>}
       </section>
 
-      <footer className="tm-footer"><div>{snapshot.sourceStatuses.map((status) => <span key={`${status.label}-${status.path}`}>{status.label} files <b>{integer.format(status.totalFileCount)}</b></span>)}<span>Events <b>{integer.format(snapshot.eventCount)}</b></span>{snapshot.settings.syncFolderPath && <span>Devices <b>{integer.format(snapshot.filterOptions.devices.length)}</b></span>}<span>Errors <b>{integer.format(snapshot.sourceStatuses.reduce((sum, status) => sum + status.parseErrorCount, 0) + snapshot.syncStatus.parseErrorCount)}</b></span></div><span>Scanned {formatDate(snapshot.generatedAt, true)}</span></footer>
+      <footer className="tm-footer"><div>{snapshot.sourceStatuses.map((status) => <span key={`${status.label}-${status.path}`}>{status.label} files <b>{integer.format(status.totalFileCount)}</b></span>)}<span>Events <b>{integer.format(snapshot.eventCount)}</b></span>{snapshot.settings.syncFolderPath && <span>Devices <b>{integer.format(snapshot.filterOptions.devices.length)}</b></span>}<span>Errors <b>{integer.format(snapshot.sourceStatuses.reduce((sum, status) => sum + status.parseErrorCount, 0) + snapshot.syncStatus.parseErrorCount)}</b></span></div><span>Scanned {formatDate(snapshot.scannedAt ?? undefined, true)}</span></footer>
     </section>
   );
 }
@@ -732,8 +774,8 @@ function SourceStatus({ status }: { status: DataSourceStatus }) {
   return <div className="tm-status-row"><StatusIcon className={ok ? "tm-positive" : status.exists && status.parseErrorCount === 0 ? "tm-tertiary" : "tm-warning"} weight="bold" aria-hidden="true" /><div><strong><i className={`tm-dot tm-${status.source}`} />{status.label}</strong><small title={status.path}>{status.path}</small></div><dl><div><dt>Scanned</dt><dd>{integer.format(status.scannedFileCount)}</dd></div><div><dt>Total</dt><dd>{integer.format(status.totalFileCount)}</dd></div>{status.parseErrorCount > 0 && <div><dt>Errors</dt><dd className="tm-warning">{integer.format(status.parseErrorCount)}</dd></div>}</dl></div>;
 }
 
-function SyncSummary({ status }: { status: SyncStatus }) {
-  const title = !status.path ? "Off" : !status.exists ? "Missing folder" : status.exportError || status.parseErrorCount ? "Needs attention" : "Active";
+function SyncSummary({ status, syncing }: { status: SyncStatus; syncing: boolean }) {
+  const title = !status.path ? "Off" : syncing ? "Syncing" : !status.exists ? "Missing folder" : status.exportError || status.parseErrorCount ? "Needs attention" : "Active";
   const Icon = !status.path ? CloudSlash : !status.exists || status.exportError || status.parseErrorCount ? Warning : CloudCheck;
   return <div className="tm-sync-summary"><Icon className={!status.path ? "tm-tertiary" : title === "Active" ? "tm-positive" : "tm-warning"} weight="bold" aria-hidden="true" /><div><strong>{title}</strong><small>{status.path || "No folder selected"}{status.lastSyncedAt ? ` · Synced ${formatDate(status.lastSyncedAt, true)}` : ""}</small></div>{status.path && <dl><div><dt>Files</dt><dd>{integer.format(status.deviceFileCount)}</dd></div><div><dt>Synced</dt><dd>{integer.format(status.importedEventCount)}</dd></div><div><dt>Exported</dt><dd>{integer.format(status.exportedEventCount)}</dd></div>{status.parseErrorCount > 0 && <div><dt>Errors</dt><dd className="tm-warning">{integer.format(status.parseErrorCount)}</dd></div>}</dl>}{status.exportError && <p className="tm-error" role="alert">{status.exportError}</p>}</div>;
 }

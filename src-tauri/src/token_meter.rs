@@ -23,7 +23,7 @@ use token_meter_core::{
         DashboardAccount, DashboardAccountState, DashboardRequest, DashboardSettings,
         DashboardSnapshotDto, compose_dashboard,
     },
-    models::{ScanResult, SyncFolderStatus, TokenDeviceMetadata, TokenSource},
+    models::{ScanResult, SyncFolderStatus, TokenDeviceMetadata},
     scanner::{AccountLogRoot, ScannerRoots, TokenLogScanner},
     settings::{AccountProvider, TokenMeterSettings},
     sync_store::{TokenSyncStore, merge_local_and_sync},
@@ -32,6 +32,7 @@ use token_meter_core::{
 use uuid::Uuid;
 
 pub(crate) mod background;
+mod collection;
 pub(crate) mod providers;
 
 pub struct TokenMeterState {
@@ -175,7 +176,12 @@ pub fn token_meter_dashboard(
 
 #[tauri::command(async)]
 pub fn token_meter_collect_usage(state: State<'_, TokenMeterState>) -> Result<bool, String> {
-    state.collect_usage()
+    state.collect_local_usage()
+}
+
+#[tauri::command(async)]
+pub fn token_meter_sync_usage(state: State<'_, TokenMeterState>) -> Result<bool, String> {
+    state.sync_usage()
 }
 
 #[tauri::command]
@@ -284,7 +290,7 @@ pub fn token_meter_set_show_full_numbers(
     state: State<'_, TokenMeterState>,
     value: bool,
 ) -> Result<DashboardSettings, String> {
-    state.with_lock(|state| {
+    state.with_local_lock(|state| {
         state.with_settings(|settings| {
             settings.show_full_token_numbers = value;
             settings
@@ -368,6 +374,15 @@ impl TokenMeterState {
     }
 
     fn with_lock<T>(
+        &self,
+        operation: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let sync = self.lock_file("usage-sync.lock")?;
+        sync.lock().map_err(string_error)?;
+        self.with_local_lock(operation)
+    }
+
+    fn with_local_lock<T>(
         &self,
         operation: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -459,46 +474,24 @@ impl TokenMeterState {
             Err(error) if error.is_database_busy() => return Ok(None),
             Err(error) => return Err(string_error(error)),
             Ok(Some(value)) => value,
-            Ok(None) => compose_dashboard(
-                request,
-                &ScanResult::default(),
-                &settings,
-                &self.local_device_name,
-                None,
-                now,
-                &Local,
-                first_weekday,
-            )
-            .map_err(string_error)?,
+            Ok(None) => {
+                let mut initial = compose_dashboard(
+                    request,
+                    &ScanResult::default(),
+                    &settings,
+                    &self.local_device_name,
+                    None,
+                    now,
+                    &Local,
+                    first_weekday,
+                )
+                .map_err(string_error)?;
+                initial.scanned_at = None;
+                initial
+            }
         };
         dashboard.settings.icloud_sync_folder_path = self.icloud_sync_folder_path();
         Ok(Some(dashboard.into()))
-    }
-
-    fn collect_usage_if_due(&self) -> Result<(), String> {
-        let last_scan = usage_index::last_scan(&self.cache_path()).map_err(string_error)?;
-        if last_scan.is_none_or(|time| Utc::now() - time >= ChronoDuration::seconds(55)) {
-            self.collect_usage()?;
-        }
-        Ok(())
-    }
-
-    fn collect_usage(&self) -> Result<bool, String> {
-        let _guard = match self.operation.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
-            Err(error) => return Err(string_error(error)),
-        };
-        let shared = self.lock_file("collector.lock")?;
-        match shared.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Ok(false),
-            Err(error) => return Err(string_error(error)),
-        }
-        let epoch = self.scan_epoch();
-        let settings = self.load_settings()?;
-        self.refresh_dashboard_data(&settings, false, true, || !self.scan_is_current(epoch))?;
-        Ok(true)
     }
 
     fn refresh_dashboard_data(
@@ -510,7 +503,6 @@ impl TokenMeterState {
     ) -> Result<usize, String> {
         let cache = TokenEventCache::open_or_create(&self.cache_path()).map_err(string_error)?;
         usage_index::prepare(&cache).map_err(string_error)?;
-        let previous = usage_index::published_status(&cache).map_err(string_error)?;
         let sync_exists = settings.sync_folder_path.as_deref().is_some_and(|path| {
             invalid_sync_folder_status(path).is_none() && Path::new(path).is_dir()
         });
@@ -529,64 +521,27 @@ impl TokenMeterState {
                 .migrate_legacy_local_device(&previous_id, &is_cancelled)
                 .map_err(string_error)?;
         }
-        let base = previous
-            .as_ref()
-            .filter(|status| {
-                status.sync_status.exists == sync_exists
-                    && status
-                        .source_statuses
-                        .iter()
-                        .any(|source| source.source == TokenSource::Antigravity)
-            })
-            .filter(|_| !rebuild_cache)
-            .map(|status| {
-                usage_index::start_of_day(
-                    status.scanned_at.min(Utc::now()) - ChronoDuration::hours(1),
-                )
-            });
-        let scan_start = base
-            .map(|base| {
-                usage_index::dirty_days(&cache)
-                    .map(|days| days.first().copied().map_or(base, |day| day.min(base)))
-            })
-            .transpose()
-            .map_err(string_error)?;
-        let mut scan = self.scan(
+        // Explicit rebuild and cleanup verification run under both locks.
+        // Timed foreground/background updates use collection.rs instead.
+        let scan = self.scan(
             settings,
             rebuild_cache,
-            base,
-            scan_start,
+            None,
+            None,
             synchronize_sync,
             &is_cancelled,
         )?;
         if synchronize_sync {
             self.sync_limits(settings);
         }
-        let changed_days = usage_index::dirty_days(&cache).map_err(string_error)?;
-        if let Some(scan_start) = scan_start {
-            // An older append or deletion can invalidate a partition outside the recent scan window.
-            if let Some(&earliest) = changed_days.first()
-                && earliest < scan_start
-            {
-                scan.events = self.cached_scan(settings, Some(earliest))?.events;
-            }
-            if changed_days.is_empty() {
-                let count = scan.events.len();
-                usage_index::publish_status(&cache, scan).map_err(string_error)?;
-                self.store_device_colors(&cache)?;
-                return Ok(count);
-            }
-        }
         let count = scan.events.len();
-        usage_index::publish(&cache, scan, base.map(|_| &changed_days), &is_cancelled).map_err(
-            |error| {
-                if is_cancelled() {
-                    DASHBOARD_REFRESH_CANCELLED.into()
-                } else {
-                    string_error(error)
-                }
-            },
-        )?;
+        usage_index::publish(&cache, scan, None, &is_cancelled).map_err(|error| {
+            if is_cancelled() {
+                DASHBOARD_REFRESH_CANCELLED.to_owned()
+            } else {
+                string_error(error)
+            }
+        })?;
         self.store_device_colors(&cache)?;
         Ok(count)
     }
@@ -771,6 +726,7 @@ impl TokenMeterState {
         self.scan_generation.load(Ordering::SeqCst) == generation
     }
 
+    #[cfg(test)]
     fn cached_scan(
         &self,
         settings: &TokenMeterSettings,
@@ -1784,6 +1740,110 @@ mod tests {
         state.collect_usage().unwrap();
         let refreshed = state.dashboard(&request).unwrap().unwrap();
         assert_eq!(refreshed.event_count, 2);
+    }
+
+    #[test]
+    fn local_usage_advances_while_sync_is_busy_and_preserves_remote_history() {
+        use token_meter_core::{
+            dashboard::DashboardFilters,
+            models::{TokenSource, TokenUsage},
+            sync::{SyncLedgerRecord, read_ledger, rewrite_local_ledger_v2},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let app = state(dir.path());
+        let folder = dir.path().join("sync");
+        let remote = folder.join("devices/remote.jsonl");
+        fs::create_dir_all(remote.parent().unwrap()).unwrap();
+        let sessions = app.home_dir.join(".codex/sessions");
+        let mut settings = app.load_settings().unwrap();
+        settings.sync_folder_path = Some(folder.to_string_lossy().into_owned());
+        settings.save(&app.settings_path()).unwrap();
+        let local = TokenSyncStore::new(
+            &folder,
+            TokenDeviceMetadata::new(&settings.local_device_id, "Mac"),
+        )
+        .local_ledger_path();
+        let peer = |amount| {
+            SyncLedgerRecord::v2(
+                "remote".into(),
+                "Remote".into(),
+                "r1".into(),
+                "2026-01-01T12:01:01Z".parse().unwrap(),
+                TokenSource::Codex,
+                "gpt".into(),
+                "/project",
+                "remote-session",
+                TokenUsage::new(amount, 0, 0, 0, 0, 0, None),
+            )
+        };
+        rewrite_local_ledger_v2(&remote, [peer(30)]).unwrap();
+        let request = DashboardRequest {
+            source: TokenSource::All,
+            range: "All".into(),
+            bucket: "auto".into(),
+            filters: DashboardFilters::default(),
+        };
+        let dashboard = || app.dashboard(&request).unwrap().unwrap();
+        write_codex_session(&sessions.join("main.jsonl"), "2026-01-01T12:00:00Z", 10);
+        assert!(app.collect_local_usage().unwrap());
+        assert!(!local.exists());
+        assert_eq!(dashboard().total.total, "10");
+        assert!(app.sync_usage().unwrap());
+        let synced = dashboard();
+        assert_eq!(synced.total.total, "40");
+        assert_eq!(synced.event_count, 2);
+        assert!(synced.sync_status.last_synced_at.is_some());
+        // Reproduce a separate process holding the cloud lock. The same hour
+        // contains both a local session and a cached, remote-only session.
+        let busy = app.lock_file("usage-sync.lock").unwrap();
+        busy.lock().unwrap();
+        write_codex_session(&sessions.join("sub.jsonl"), "2026-01-01T12:02:00Z", 7);
+        assert!(app.collect_local_usage().unwrap());
+        assert!(!app.sync_usage().unwrap());
+        let ahead = dashboard();
+        assert_eq!(ahead.total.total, "47");
+        assert_eq!(
+            ahead.sync_status.last_synced_at,
+            synced.sync_status.last_synced_at
+        );
+        assert_eq!(read_ledger(&local, None).unwrap().records.len(), 1);
+        drop(busy);
+
+        // A partial cloud write must neither remove the previous remote data
+        // nor advance the last successful sync time.
+        fs::write(&remote, b"{incomplete\n").unwrap();
+        assert!(app.sync_usage().unwrap());
+        let failed = dashboard();
+        assert!(failed.sync_status.parse_error_count > 0);
+        assert_eq!(
+            failed.sync_status.last_synced_at,
+            synced.sync_status.last_synced_at
+        );
+        assert_eq!(failed.total.total, "47");
+        rewrite_local_ledger_v2(&remote, [peer(60)]).unwrap();
+        assert!(app.sync_usage().unwrap());
+        let recovered = dashboard();
+        assert_eq!(recovered.scanned_at, ahead.scanned_at);
+        assert_eq!(recovered.total.total, "77");
+        assert_eq!(recovered.event_count, 3);
+        assert_eq!(read_ledger(&local, None).unwrap().records.len(), 2);
+        assert_eq!(recovered.sync_status.parse_error_count, 0);
+        assert!(app.collect_usage().unwrap());
+        assert_eq!(dashboard().total.total, "77");
+        assert_eq!(dashboard().sync_status.exported_event_count, 0);
+
+        // Disabling and re-enabling the same folder must not double count or
+        // lose remote-only history, even with no new file writes.
+        settings.sync_folder_path = None;
+        settings.save(&app.settings_path()).unwrap();
+        app.invalidate_dashboard_data().unwrap();
+        app.collect_usage().unwrap();
+        assert_eq!(dashboard().total.total, "17");
+        settings.sync_folder_path = Some(folder.to_string_lossy().into_owned());
+        settings.save(&app.settings_path()).unwrap();
+        app.invalidate_dashboard_data().unwrap();
+        app.collect_usage().unwrap();
+        assert_eq!(dashboard().total.total, "77");
     }
 
     #[test]

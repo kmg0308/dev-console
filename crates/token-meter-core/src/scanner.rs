@@ -76,6 +76,26 @@ impl<'a> TokenLogScanner<'a> {
         event_after: Option<DateTime<Utc>>,
         is_cancelled: impl Fn() -> bool,
     ) -> ScanResult {
+        self.scan_impl(modified_after, event_after, false, is_cancelled)
+    }
+
+    /// Update the working cache without loading all of today's events for publication.
+    /// The publisher reloads only changed hours after this pass.
+    pub fn scan_changes(
+        &self,
+        modified_after: DateTime<Utc>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> ScanResult {
+        self.scan_impl(Some(modified_after), None, true, is_cancelled)
+    }
+
+    fn scan_impl(
+        &self,
+        modified_after: Option<DateTime<Utc>>,
+        event_after: Option<DateTime<Utc>>,
+        changes_only: bool,
+        is_cancelled: impl Fn() -> bool,
+    ) -> ScanResult {
         if is_cancelled() {
             return ScanResult::default();
         }
@@ -156,8 +176,9 @@ impl<'a> TokenLogScanner<'a> {
                 }) {
                     continue;
                 }
-                match self.cached_or_parsed_events(file, &is_cancelled) {
-                    Ok(events) => fresh_events.extend(events),
+                match self.cached_or_parsed_events(file, changes_only, &is_cancelled) {
+                    Ok(events) if !changes_only => fresh_events.extend(events),
+                    Ok(_) => {}
                     Err(()) => root.parse_error_count += 1,
                 }
                 if is_cancelled() {
@@ -196,6 +217,7 @@ impl<'a> TokenLogScanner<'a> {
                         .into_iter()
                         .map(|home| (home.join("sessions"), home.join("archived_sessions"))),
                 );
+            let mut cached_origins = None;
             for (sessions_root, archive_root) in pairs {
                 let sessions_root = canonical_or_owned(&sessions_root);
                 let archive_root = canonical_or_owned(&archive_root);
@@ -208,32 +230,27 @@ impl<'a> TokenLogScanner<'a> {
                             })
                     })
                     .flat_map(|root| &root.files)
-                    .filter(|file| {
-                        cache
-                            .has_current_local_events(&file.snapshot)
-                            .unwrap_or(false)
-                    })
                     .filter_map(|file| {
-                        codex_archive_match_key(&file.path)
-                            .map(|key| (key, file.snapshot.path.clone()))
+                        codex_archive_match_key(&file.path).map(|key| (key, &file.snapshot))
                     })
                     .collect::<HashMap<_, _>>();
                 if !archived.is_empty() {
-                    let moved = cache
-                        .local_log_origins(None)
-                        .unwrap_or_default()
-                        .into_iter()
+                    let origins = cached_origins
+                        .get_or_insert_with(|| cache.local_log_origins(None).unwrap_or_default());
+                    let moved = origins
+                        .iter()
                         .filter_map(|(path, source)| {
-                            let old = Path::new(&path);
-                            if source != TokenSource::Codex
-                                || !old.starts_with(&sessions_root)
-                                || old.exists()
+                            let old = Path::new(path);
+                            if *source != TokenSource::Codex || !old.starts_with(&sessions_root) {
+                                return None;
+                            }
+                            let archive = archived.get(&codex_archive_match_key(old)?)?;
+                            if old.exists()
+                                || !cache.has_current_local_events(archive).unwrap_or(false)
                             {
                                 return None;
                             }
-                            archived
-                                .get(&codex_archive_match_key(old)?)
-                                .map(|archive| (path, archive.clone()))
+                            Some((path, &archive.path))
                         })
                         .collect::<Vec<_>>();
                     let mut overlap_errors = 0;
@@ -241,7 +258,7 @@ impl<'a> TokenLogScanner<'a> {
                         if is_cancelled() {
                             return ScanResult::default();
                         }
-                        if cache.remove_moved_codex_overlap(&old, &archive).is_err() {
+                        if cache.remove_moved_codex_overlap(old, archive).is_err() {
                             overlap_errors += 1;
                         }
                     }
@@ -257,12 +274,19 @@ impl<'a> TokenLogScanner<'a> {
                 }
             }
         }
+        if changes_only {
+            return self.make_result(roots, hermes, Vec::new(), Vec::new());
+        }
         let cached_events = self
             .cache
             .and_then(|cache| cache.events(event_after).ok())
             .unwrap_or_default();
         let events = deduplicated(cached_events.into_iter().chain(fresh_events));
-        self.make_result(roots, hermes, events, event_after)
+        let cached_origins = self
+            .cache
+            .and_then(|cache| cache.local_log_origins(event_after).ok())
+            .unwrap_or_default();
+        self.make_result(roots, hermes, events, cached_origins)
     }
 
     pub fn cached_result(&self, event_after: Option<DateTime<Utc>>) -> Option<ScanResult> {
@@ -358,6 +382,7 @@ impl<'a> TokenLogScanner<'a> {
     fn cached_or_parsed_events(
         &self,
         file: &LogFile,
+        changes_only: bool,
         is_cancelled: &impl Fn() -> bool,
     ) -> Result<Vec<TokenEvent>, ()> {
         if let Some(cache) = self.cache
@@ -368,7 +393,7 @@ impl<'a> TokenLogScanner<'a> {
                 CachedFile::ParseError => Err(()),
             };
         }
-        if let Some(events) = self.append_cached_events(file, is_cancelled) {
+        if let Some(events) = self.append_cached_events(file, changes_only, is_cancelled) {
             return events;
         }
         let parsed = self.parse(file, 0, is_cancelled);
@@ -385,8 +410,13 @@ impl<'a> TokenLogScanner<'a> {
                             .with_account(file.account_id.clone())
                     })
                     .collect::<Vec<_>>();
-                if let Some(cache) = self.cache {
-                    let _ = cache.replace_local_events(&file.snapshot, &events, false);
+                if let Some(cache) = self.cache
+                    && cache
+                        .replace_local_events(&file.snapshot, &events, false)
+                        .is_err()
+                    && changes_only
+                {
+                    return Err(());
                 }
                 Ok(events)
             }
@@ -402,6 +432,7 @@ impl<'a> TokenLogScanner<'a> {
     fn append_cached_events(
         &self,
         file: &LogFile,
+        changes_only: bool,
         is_cancelled: &impl Fn() -> bool,
     ) -> Option<Result<Vec<TokenEvent>, ()>> {
         let cache = self.cache?;
@@ -411,8 +442,13 @@ impl<'a> TokenLogScanner<'a> {
             modified_at: base.modified_at,
             ..file.snapshot.clone()
         };
-        let CachedFile::Events(cached_events) = cache.cached_file(&base_snapshot).ok()?? else {
-            return None;
+        let cached_events = if changes_only {
+            Vec::new()
+        } else {
+            let CachedFile::Events(events) = cache.cached_file(&base_snapshot).ok()?? else {
+                return None;
+            };
+            events
         };
         let new_events = match self.parse(file, base.size as u64, is_cancelled) {
             Ok(events) => events,
@@ -459,12 +495,8 @@ impl<'a> TokenLogScanner<'a> {
         roots: Vec<RootScan>,
         hermes: HermesScanOutcome,
         events: Vec<TokenEvent>,
-        event_after: Option<DateTime<Utc>>,
+        cached_origins: Vec<(String, TokenSource)>,
     ) -> ScanResult {
-        let cached_origins = self
-            .cache
-            .and_then(|cache| cache.local_log_origins(event_after).ok())
-            .unwrap_or_default();
         let mut source_statuses = roots
             .into_iter()
             .filter_map(|root| {

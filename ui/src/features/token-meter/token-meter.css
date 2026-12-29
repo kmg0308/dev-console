@@ -159,9 +159,11 @@
 .tm-update-banner p { flex: 1; margin: 0; font-size: 13px; }
 
 .tm-summary { margin-top: 18px; padding: 18px; border-color: var(--tm-border); background: var(--tm-elevated); }
-.tm-summary .tm-section-heading { margin-bottom: 16px; }
+.tm-summary .tm-section-heading { margin-bottom: 16px; flex-wrap: wrap; align-items: center; }
+.tm-summary-actions { margin-left: auto; }
+.tm-freshness { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: flex-end; font-variant-numeric: tabular-nums; }
 .tm-summary-context, .tm-summary-actions { min-width: 0; gap: 10px; }
-.tm-scanning { display: inline-flex; align-items: center; gap: 6px; color: var(--tm-secondary); font-size: 12px; }
+.tm-scanning { display: inline-flex; white-space: nowrap; align-items: center; gap: 6px; color: var(--tm-secondary); font-size: 12px; }
 .tm-scanning svg { width: 14px; height: 14px; }
 .tm-compact-pill { display: inline-flex; height: 28px; align-items: center; gap: 7px; padding: 0 10px; border: 1px solid var(--tm-subtle); border-radius: 8px; color: var(--tm-secondary); background: var(--tm-control); font-size: 12px; font-weight: 600; }
 .tm-total { margin: 0; overflow: hidden; font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }

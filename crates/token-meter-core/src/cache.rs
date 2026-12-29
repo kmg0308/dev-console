@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
 };
 
@@ -19,6 +19,7 @@ use crate::{
     models::{TokenDeviceMetadata, TokenEvent, TokenSource, TokenUsage},
     settings::AccountProvider,
     sync::{SyncLedgerRecord, privacy_hash},
+    sync_store::merge_local_and_sync,
 };
 
 pub const MAX_FIXTURE_MIGRATION_BYTES: u64 = 16 * 1024 * 1024;
@@ -401,7 +402,86 @@ impl TokenEventCache {
         snapshot: &FileSnapshot,
         events: &[TokenEvent],
     ) -> Result<(), CacheError> {
-        self.replace_events(OriginKind::SyncLedger, snapshot, events, false)
+        // A cloud provider can replace the file without changing any events.
+        // Diff a single sequential read against borrowed keys, before taking
+        // the SQLite writer lock. Preserve the input order for new rows.
+        let origin = self.origin_file(OriginKind::SyncLedger, &snapshot.path)?;
+        // Previously invalid origins were excluded by cached_sync_paths. Their
+        // rows must become visible to the index when successfully revalidated.
+        let was_visible = origin
+            .as_ref()
+            .is_some_and(|file| file.parser_version == CACHE_PARSER_VERSION && !file.parse_error);
+        let mut pending: HashMap<_, _> = events
+            .iter()
+            .enumerate()
+            .map(|(i, e)| ((e.device_id.as_str(), e.id.as_str()), i))
+            .collect();
+        let event_count = pending.len() as i64;
+        let mut removed = Vec::new();
+        {
+            let mut statement = self.connection.prepare(
+                "SELECT rowid, device_id, event_id, timestamp, source, priority, event_json
+                 FROM event_records INDEXED BY idx_event_records_origin
+                 WHERE origin_kind = 'sync_ledger' AND origin_path = ?1",
+            )?;
+            let mut rows = statement.query([&snapshot.path])?;
+            let mut json = Vec::new();
+            while let Some(row) = rows.next()? {
+                let key = (
+                    row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?,
+                    row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?,
+                );
+                let Some(&index) = pending.get(&key) else {
+                    removed.push(row.get::<_, i64>(0)?);
+                    continue;
+                };
+                if !was_visible {
+                    continue;
+                }
+                let event = &events[index];
+                json.clear();
+                serde_json::to_writer(&mut json, event)?;
+                if row.get::<_, f64>(3)? == unix_timestamp(event.timestamp)
+                    && row.get_ref(4)?
+                        == rusqlite::types::ValueRef::Text(source_name(event.source).as_bytes())
+                    && row.get::<_, i64>(5)? == 1
+                    && row.get_ref(6)? == rusqlite::types::ValueRef::Blob(&json)
+                {
+                    pending.remove(&(event.device_id.as_str(), event.id.as_str()));
+                }
+            }
+        }
+        let mut changed: Vec<_> = pending.into_values().collect();
+        changed.sort_unstable();
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        if self.origin_file(OriginKind::SyncLedger, &snapshot.path)? != origin {
+            return Err(CacheError::SyncOriginChanged);
+        }
+        {
+            let mut delete = transaction.prepare(
+                "DELETE FROM event_records WHERE rowid = ?1
+                   AND origin_kind = 'sync_ledger' AND origin_path = ?2",
+            )?;
+            for rowid in removed {
+                delete.execute(params![rowid, snapshot.path])?;
+            }
+        }
+        insert_events(
+            &transaction,
+            OriginKind::SyncLedger,
+            &snapshot.path,
+            changed.into_iter().map(|i| &events[i]),
+        )?;
+        insert_origin(
+            &transaction,
+            OriginKind::SyncLedger,
+            snapshot,
+            false,
+            event_count,
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     fn replace_events(
@@ -415,10 +495,6 @@ impl TokenEventCache {
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
         transaction.execute(
             "DELETE FROM event_records WHERE origin_kind = ?1 AND origin_path = ?2",
-            params![origin_kind.as_str(), snapshot.path],
-        )?;
-        transaction.execute(
-            "DELETE FROM origin_files WHERE origin_kind = ?1 AND origin_path = ?2",
             params![origin_kind.as_str(), snapshot.path],
         )?;
         insert_origin(
@@ -448,7 +524,34 @@ impl TokenEventCache {
         snapshot: &FileSnapshot,
         events: &[TokenEvent],
     ) -> Result<(), CacheError> {
-        self.append_events(OriginKind::SyncLedger, snapshot, events)
+        // A ledger is first-record-wins. Only count truly new keys so the
+        // append cost does not include counting the entire cached prefix.
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let previous = self
+            .origin_file(OriginKind::SyncLedger, &snapshot.path)?
+            .ok_or(CacheError::SyncOriginChanged)?;
+        let mut count = previous.event_count;
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO event_records (
+                    origin_kind, origin_path, device_id, event_id, timestamp, source, priority, event_json
+                 ) VALUES ('sync_ledger', ?1, ?2, ?3, ?4, ?5, 1, ?6) ON CONFLICT DO NOTHING",
+            )?;
+            for event in events {
+                count += insert.execute(params![
+                    snapshot.path,
+                    event.device_id,
+                    event.id,
+                    unix_timestamp(event.timestamp),
+                    source_name(event.source),
+                    serde_json::to_vec(event)?,
+                ])? as i64;
+            }
+        }
+        insert_origin(&transaction, OriginKind::SyncLedger, snapshot, false, count)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     fn append_events(
@@ -459,10 +562,6 @@ impl TokenEventCache {
     ) -> Result<(), CacheError> {
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "DELETE FROM origin_files WHERE origin_kind = ?1 AND origin_path = ?2",
-            params![origin_kind.as_str(), snapshot.path],
-        )?;
         insert_events(&transaction, origin_kind, &snapshot.path, events)?;
         let event_count: i64 = transaction.query_row(
             "SELECT COUNT(*) FROM event_records WHERE origin_kind = ?1 AND origin_path = ?2",
@@ -717,6 +816,86 @@ impl TokenEventCache {
         )
     }
 
+    pub(crate) fn cached_sync_paths(&self, folder: &Path) -> Result<Vec<String>, CacheError> {
+        let devices = folder.join("devices");
+        let mut origins = self.connection.prepare(
+            "SELECT origin_path FROM origin_files
+             WHERE origin_kind = 'sync_ledger' AND parser_version = ?1 AND parse_error = 0",
+        )?;
+        let mut paths = Vec::new();
+        for path in origins.query_map([CACHE_PARSER_VERSION], |row| row.get::<_, String>(0))? {
+            let path = path?;
+            if Path::new(&path).parent() == Some(&devices) {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Read only the affected UTC hours, without touching any cloud files.
+    /// The caller passes the canonical root used by the last verified sync.
+    pub fn events_in_hours(
+        &self,
+        hours: &BTreeSet<DateTime<Utc>>,
+        sync_folder: Option<&Path>,
+    ) -> Result<Vec<TokenEvent>, CacheError> {
+        if hours.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read = self.connection.unchecked_transaction()?;
+        let paths = sync_folder
+            .map(|folder| self.cached_sync_paths(folder))
+            .transpose()?
+            .unwrap_or_default();
+
+        // Choose the winner across *all* hours. A duplicate ledger entry can
+        // have a different timestamp from its local or earlier-ledger copy.
+        let active = (3..3 + paths.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut statement = read.prepare(&format!(
+            "SELECT e.event_json FROM event_records AS e INDEXED BY idx_event_records_timestamp
+             WHERE e.timestamp >= ?1 AND e.timestamp < ?2
+               AND (e.origin_kind IN ('local_log', 'hermes_database')
+                    OR (e.origin_kind='sync_ledger' AND e.origin_path IN ({active})))
+               AND NOT EXISTS (
+                   SELECT 1 FROM event_records AS other INDEXED BY idx_event_records_identity
+                   WHERE other.device_id=e.device_id AND other.event_id=e.event_id
+                     AND other.rowid<>e.rowid
+                     AND (
+                         (other.origin_kind IN ('local_log', 'hermes_database')
+                          AND (e.origin_kind='sync_ledger' OR
+                               (other.priority, other.timestamp, other.rowid) >
+                               (e.priority, e.timestamp, e.rowid)))
+                         OR (e.origin_kind='sync_ledger' AND other.origin_kind='sync_ledger'
+                             AND other.origin_path IN ({active}) AND other.origin_path<e.origin_path)
+                     )
+               )"
+        ))?;
+        for (i, path) in paths.iter().enumerate() {
+            statement.raw_bind_parameter(i + 3, path)?;
+        }
+        let mut result = Vec::new();
+        for hour in hours {
+            statement.raw_bind_parameter(1, hour.timestamp())?;
+            statement.raw_bind_parameter(2, hour.timestamp() + 3600)?;
+            let mut rows = statement.raw_query();
+            let mut events = Vec::new();
+            while let Some(row) = rows.next()? {
+                let bytes = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+                if let Ok(event) = serde_json::from_slice(bytes) {
+                    events.push(event);
+                }
+            }
+            // Also collapse matching Antigravity steps across devices.
+            result.extend(merge_local_and_sync(events, []));
+        }
+        drop(statement);
+        read.commit()?;
+        Ok(result)
+    }
+
     pub fn recent_claude_events(
         path: &Path,
         since: DateTime<Utc>,
@@ -850,13 +1029,15 @@ impl TokenEventCache {
         &self,
         modified_after: Option<DateTime<Utc>>,
     ) -> Result<Vec<(String, TokenSource)>, CacheError> {
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT DISTINCT origin_path, source
-             FROM event_records
-             WHERE origin_kind = 'local_log' {}
-             ORDER BY origin_path",
-            cutoff_clause(modified_after, "AND timestamp >= ?1"),
-        ))?;
+        // Archive overlap checks need one row per file, not one per event.
+        let mut statement = self.connection.prepare(if modified_after.is_some() {
+            "SELECT DISTINCT origin_path, source FROM event_records
+             WHERE origin_kind = 'local_log' AND timestamp >= ?1 ORDER BY origin_path"
+        } else {
+            "SELECT origin_path, source FROM origin_files
+             WHERE origin_kind = 'local_log' AND event_count > 0 AND source IS NOT NULL
+             ORDER BY origin_path"
+        })?;
         let rows = statement.query_map(
             params_from_iter(modified_after.map(unix_timestamp)),
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
@@ -1363,7 +1544,7 @@ fn insert_origin(
     event_count: i64,
 ) -> Result<(), CacheError> {
     connection.execute(
-        "INSERT INTO origin_files (
+        "INSERT OR REPLACE INTO origin_files (
             origin_kind, origin_path, source, file_size, modified_at, parser_version,
             device_id, parse_error, event_count, first_event_at, last_event_at, scanned_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10)",
@@ -1453,11 +1634,11 @@ fn copy_legacy_accounts(destination: &Connection, legacy_path: &Path) -> Result<
     Ok(())
 }
 
-fn insert_events(
+fn insert_events<'a>(
     connection: &Connection,
     origin_kind: OriginKind,
     origin_path: &str,
-    events: &[TokenEvent],
+    events: impl IntoIterator<Item = &'a TokenEvent>,
 ) -> Result<(), CacheError> {
     let priority = if origin_kind == OriginKind::SyncLedger {
         1
@@ -1794,6 +1975,8 @@ impl ExpectedColumn {
 
 #[derive(Debug, Error)]
 pub enum CacheError {
+    #[error("cached sync ledger changed during reconciliation")]
+    SyncOriginChanged,
     #[error("usage history timestamp is invalid: {0}")]
     InvalidHistoryTimestamp(#[from] chrono::ParseError),
     #[error("cache I/O failed: {0}")]
@@ -1823,6 +2006,175 @@ impl CacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ledger_file(path: &Path) -> FileSnapshot {
+        FileSnapshot {
+            path: path.to_string_lossy().into_owned(),
+            source: None,
+            size: 100,
+            modified_at: 1.0,
+            device_id: Some("v2:original".into()),
+        }
+    }
+
+    fn ledger_event(device: &str, id: &str, hour: i64) -> TokenEvent {
+        TokenEvent::new(
+            id,
+            TokenSource::Codex,
+            DateTime::from_timestamp(hour * 3600, 0).unwrap(),
+            device,
+            device,
+            "project",
+            "session",
+            "model",
+            TokenUsage {
+                input: 10,
+                total: 10,
+                ..Default::default()
+            },
+            format!("sync://{device}/{id}"),
+        )
+    }
+
+    #[test]
+    fn replaced_ledger_updates_only_changed_events_and_append_ignores_existing_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = TokenEventCache::open_or_create(&dir.path().join("cache.sqlite")).unwrap();
+        let mut file = ledger_file(&dir.path().join("devices/one.jsonl"));
+        let keep = ledger_event("one", "keep", 1);
+        let mut edit = ledger_event("one", "edit", 2);
+        let remove = ledger_event("one", "remove", 3);
+        let added = ledger_event("one", "added", 4);
+        cache
+            .replace_sync_events(&file, &[keep.clone(), edit.clone(), remove])
+            .unwrap();
+        // Fail if a file replacement rewrites an untouched row, even if the
+        // resulting data would be identical.
+        cache
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER keep_delete BEFORE DELETE ON event_records WHEN OLD.event_id='keep'
+                 BEGIN SELECT RAISE(ABORT, 'unexpected deletion'); END;
+             CREATE TRIGGER keep_update BEFORE UPDATE ON event_records WHEN OLD.event_id='keep'
+                 BEGIN SELECT RAISE(ABORT, 'unexpected update'); END;",
+            )
+            .unwrap();
+        file.device_id = Some("v2:replacement".into());
+        edit.model = "new-model".into();
+        cache
+            .replace_sync_events(&file, &[added.clone(), edit.clone(), keep.clone()])
+            .unwrap();
+        let stored = cache
+            .origin_file(OriginKind::SyncLedger, &file.path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.device_id, file.device_id);
+        assert_eq!(stored.event_count, 3);
+        file.size += 10;
+        let last = ledger_event("one", "last", 6);
+        cache
+            .append_sync_events(
+                &file,
+                &[ledger_event("one", "keep", 5), last.clone(), last.clone()],
+            )
+            .unwrap();
+        let stored = cache
+            .origin_file(OriginKind::SyncLedger, &file.path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.event_count, 4);
+        assert_eq!(stored.file_size, file.size);
+        assert_eq!(
+            cache.sync_events(&[file.path], None).unwrap(),
+            vec![keep, edit, added, last],
+        );
+    }
+
+    #[test]
+    fn affected_hours_match_merged_cache_without_opening_the_sync_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = TokenEventCache::open_or_create(&dir.path().join("cache.sqlite")).unwrap();
+        let root = dir.path().join("offline");
+        let first = ledger_file(&root.join("devices/a.jsonl"));
+        let second = ledger_file(&root.join("devices/b.jsonl"));
+        let foreign = ledger_file(&root.join("other/devices/c.jsonl"));
+        let mut local = ledger_event("mac", "local", 1);
+        local.raw_file_path = "/local/codex.jsonl".into();
+        let mut ag = ledger_event("mac", "same-step", 4);
+        ag.source = TokenSource::Antigravity;
+        ag.raw_file_path = "/local/ag.jsonl".into();
+        let mut peer = ledger_event("windows", "same-step", 4);
+        peer.source = TokenSource::Antigravity;
+        let mut log = ledger_file(Path::new(&local.raw_file_path));
+        log.source = Some(TokenSource::Codex);
+        cache
+            .replace_local_events(&log, &[local.clone(), ag.clone()], false)
+            .unwrap();
+        let remote = ledger_event("windows", "remote", 4);
+        cache
+            .replace_sync_events(
+                &first,
+                &[
+                    ledger_event("mac", "local", 4),
+                    ledger_event("windows", "dup", 2),
+                    peer,
+                ],
+            )
+            .unwrap();
+        cache
+            .replace_sync_events(
+                &second,
+                &[
+                    ledger_event("windows", "dup", 4),
+                    ledger_event("windows", "later", 5),
+                    remote.clone(),
+                ],
+            )
+            .unwrap();
+        cache
+            .replace_sync_events(&foreign, &[ledger_event("foreign", "excluded", 4)])
+            .unwrap();
+        let hours = BTreeSet::from([local.timestamp, remote.timestamp]);
+        assert_eq!(
+            cache.events_in_hours(&hours, Some(&root)).unwrap(),
+            vec![local.clone(), remote, ag.clone()]
+        );
+        assert_eq!(
+            cache.events_in_hours(&hours, None).unwrap(),
+            vec![local, ag]
+        );
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn revalidating_an_obsolete_ledger_marks_its_newly_visible_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = TokenEventCache::open_or_create(&dir.path().join("cache.sqlite")).unwrap();
+        let file = ledger_file(&dir.path().join("devices/remote.jsonl"));
+        let events = [ledger_event("remote", "same", 1)];
+        cache.replace_sync_events(&file, &events).unwrap();
+        cache
+            .connection
+            .execute(
+                "UPDATE origin_files SET parser_version = ?1 WHERE origin_kind = 'sync_ledger'",
+                [CACHE_PARSER_VERSION - 1],
+            )
+            .unwrap();
+        crate::usage_index::prepare(&cache).unwrap();
+        let hours = BTreeSet::from([events[0].timestamp]);
+        assert!(
+            cache
+                .events_in_hours(&hours, Some(dir.path()))
+                .unwrap()
+                .is_empty()
+        );
+        cache.replace_sync_events(&file, &events).unwrap();
+        assert_eq!(crate::usage_index::dirty_hours(&cache).unwrap(), hours);
+        assert_eq!(
+            cache.events_in_hours(&hours, Some(dir.path())).unwrap(),
+            events
+        );
+    }
 
     fn account_usage(fetched_at: DateTime<Utc>, used_percent: i64) -> CodexAccountUsage {
         CodexAccountUsage {
