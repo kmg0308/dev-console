@@ -11,32 +11,46 @@ if (!triple) throw new Error("TAURI_ENV_TARGET_TRIPLE is required");
 const release = process.env.TAURI_ENV_DEBUG !== "true";
 const target = resolve(root, process.env.CARGO_TARGET_DIR || "target");
 const extension = triple.includes("windows") ? ".exe" : "";
-const helpers = ["runtime-atlas-supervisor", "runtime-atlas"];
+const helpers = [
+  { bin: "runtime-atlas-supervisor", pkg: "runtime-atlas-supervisor" },
+  { bin: "runtime-atlas", pkg: "runtime-atlas-cli" },
+];
 
 function run(command, args) {
   const result = spawnSync(command, args, { cwd: root, stdio: "inherit" });
   if (result.status !== 0) throw new Error(`${command} failed with status ${result.status}`);
 }
 
-function build(helper, targetTriple) {
-  const packageName = helper === "runtime-atlas" ? "runtime-atlas-cli" : helper;
-  const args = ["build", "-p", packageName, "--bin", helper, "--target", targetTriple];
+function buildTarget(targetTriple) {
+  const args = ["build", "--locked", "--target", targetTriple];
+  for (const { pkg, bin } of helpers) {
+    args.push("-p", pkg, "--bin", bin);
+  }
   if (release) args.push("--release");
   run("cargo", args);
-  return join(target, targetTriple, release ? "release" : "debug", `${helper}${targetTriple.includes("windows") ? ".exe" : ""}`);
+  const ext = targetTriple.includes("windows") ? ".exe" : "";
+  const profileDir = join(target, targetTriple, release ? "release" : "debug");
+  return Object.fromEntries(helpers.map(({ bin }) => [bin, join(profileDir, `${bin}${ext}`)]));
 }
 
-for (const helper of helpers) {
+const builtTargets = triple === "universal-apple-darwin"
+  ? {
+      arm: buildTarget("aarch64-apple-darwin"),
+      intel: buildTarget("x86_64-apple-darwin"),
+    }
+  : { single: buildTarget(triple) };
+
+for (const { bin: helper } of helpers) {
   const destination = join(root, "src-tauri", "binaries", `${helper}-${triple}${extension}`);
   mkdirSync(dirname(destination), { recursive: true });
   if (triple === "universal-apple-darwin") {
-    const arm = build(helper, "aarch64-apple-darwin");
-    const intel = build(helper, "x86_64-apple-darwin");
+    const arm = builtTargets.arm[helper];
+    const intel = builtTargets.intel[helper];
     copyFileSync(arm, join(root, "src-tauri", "binaries", `${helper}-aarch64-apple-darwin`));
     copyFileSync(intel, join(root, "src-tauri", "binaries", `${helper}-x86_64-apple-darwin`));
     run("lipo", [arm, intel, "-create", "-output", destination]);
   } else {
-    copyFileSync(build(helper, triple), destination);
+    copyFileSync(builtTargets.single[helper], destination);
   }
   if (!extension) {
     await chmod(destination, 0o755);
