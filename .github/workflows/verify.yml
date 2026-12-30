@@ -305,7 +305,7 @@ jobs:
           test "${{ needs.release-windows.result }}" = success
 
   publish:
-    if: github.event_name == 'push'
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.verify.result == 'success' }}
     needs: verify
     runs-on: ubuntu-latest
     permissions:
