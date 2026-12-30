@@ -10,10 +10,11 @@ permissions:
 
 concurrency:
   group: verify-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:
+    if: github.event_name == 'pull_request'
     name: Checks (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -23,188 +24,285 @@ jobs:
         include:
           - name: macOS
             os: macos-15
+            cache_key: checks-macos
           # This validates a Windows Server runner, not Windows 10 22H2 runtime behavior.
           - name: Windows Server 2022 compile checks
             os: windows-2022
+            cache_key: checks-windows
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ matrix.cache_key }}
+          cache-on-failure: true
       - run: npm ci
       - run: npm run check
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
 
-  bundles:
-    name: ${{ matrix.app.id }} (${{ matrix.name }})
-    needs: checks
-    runs-on: ${{ matrix.os }}
+  release-macos:
+    if: github.event_name == 'push'
+    name: Release (macOS universal)
+    runs-on: macos-15
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        app:
-          - id: token-meter
-            product: TokenMeter
-            binary: TokenMeter
-            identifier: local.tokenmeter.app
-            runtime: false
-          - id: runtime-atlas
-            product: RuntimeAtlas
-            binary: RuntimeAtlas
-            identifier: com.kmg0308.runtimeatlas
-            runtime: true
-          - id: dev-console
-            product: DevConsole
-            binary: DevConsole
-            identifier: com.kmg0308.devconsole
-            runtime: true
-        platform: [macos, windows]
-        include:
-          - platform: macos
-            name: macOS universal
-            os: macos-15
-            target: universal-apple-darwin
-            bundles: app,dmg
-            bundle_dir: dmg
-            bundle_suffix: universal.dmg
-          # This validates an x64 NSIS package on Windows Server, not Windows 10 22H2.
-          - platform: windows
-            name: Windows Server 2022 x64 package smoke
-            os: windows-2022
-            target: x86_64-pc-windows-msvc
-            bundles: nsis
-            bundle_dir: nsis
-            bundle_suffix: x64-setup.exe
     env:
-      BUILD_VERSION: ${{ github.event_name == 'push' && format('0.3.{0}', github.run_number) || '0.3.0' }}
+      BUILD_VERSION: 0.3.${{ github.run_number }}
+      TARGET: universal-apple-darwin
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
       - name: Install macOS Rust targets
-        if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Install Windows Rust target
-        if: runner.os == 'Windows'
-        run: rustup target add x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-macos-universal
+          cache-on-failure: true
       - run: npm ci
-      - name: Prepare release build
-        if: github.event_name == 'push'
+      - run: npm run check
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - name: Prepare clean bundle output and shared sidecars
+        env:
+          TAURI_ENV_TARGET_TRIPLE: universal-apple-darwin
+          TAURI_ENV_DEBUG: 'false'
+        run: |
+          rm -rf target/universal-apple-darwin/release/bundle "$RUNNER_TEMP/release-artifacts" "$RUNNER_TEMP/updater-artifacts"
+          mkdir -p "$RUNNER_TEMP/release-artifacts" "$RUNNER_TEMP/updater-artifacts"
+          npm run sidecars
+      - name: Build and verify TokenMeter
+        run: |
+          node scripts/build-release.mjs --ci-overlay token-meter "$TARGET" "$BUILD_VERSION" bundle "$RUNNER_TEMP/token-meter.ci.conf.json"
+          npm run tauri -- build --ci --no-sign --config apps/token-meter/tauri.conf.json --config "$RUNNER_TEMP/token-meter.ci.conf.json" --target "$TARGET" --bundles app,dmg
+          DMG="target/$TARGET/release/bundle/dmg/TokenMeter_${BUILD_VERSION}_universal.dmg"
+          bash scripts/verify-macos-bundle.sh "$DMG" TokenMeter TokenMeter local.tokenmeter.app "$BUILD_VERSION" false
+          cp "$DMG" "$RUNNER_TEMP/release-artifacts/"
+      - name: Build and verify RuntimeAtlas
+        run: |
+          node scripts/build-release.mjs --ci-overlay runtime-atlas "$TARGET" "$BUILD_VERSION" bundle "$RUNNER_TEMP/runtime-atlas.ci.conf.json"
+          npm run tauri -- build --ci --no-sign --config apps/runtime-atlas/tauri.conf.json --config "$RUNNER_TEMP/runtime-atlas.ci.conf.json" --target "$TARGET" --bundles app,dmg
+          DMG="target/$TARGET/release/bundle/dmg/RuntimeAtlas_${BUILD_VERSION}_universal.dmg"
+          bash scripts/verify-macos-bundle.sh "$DMG" RuntimeAtlas RuntimeAtlas com.kmg0308.runtimeatlas "$BUILD_VERSION" true
+          npm run test:runtime-atlas:macos-package -- "target/$TARGET/release/bundle/macos/RuntimeAtlas.app"
+          cp "$DMG" "$RUNNER_TEMP/release-artifacts/"
+      - name: Prepare DevConsole updater overlay
         env:
           TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: >-
           node scripts/build-release.mjs
-          --ci-overlay
-          '${{ matrix.app.id }}'
-          '${{ matrix.target }}'
-          '${{ env.BUILD_VERSION }}'
-          '${{ matrix.app.id == 'dev-console' && 'updater' || 'bundle' }}'
-          '${{ runner.temp }}/tauri.ci.conf.json'
-      - name: Build pull request bundle
-        if: github.event_name == 'pull_request'
-        run: npm run tauri -- build --ci --no-sign --config apps/${{ matrix.app.id }}/tauri.conf.json --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-      - name: Build unsigned release bundle
-        if: github.event_name == 'push' && matrix.app.id != 'dev-console'
-        run: npm run tauri -- build --ci --no-sign --config apps/${{ matrix.app.id }}/tauri.conf.json --config '${{ runner.temp }}/tauri.ci.conf.json' --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          --ci-overlay dev-console "$TARGET" "$BUILD_VERSION" updater "$RUNNER_TEMP/dev-console.ci.conf.json"
       - name: Build updater-signed DevConsole release
-        if: github.event_name == 'push' && matrix.app.id == 'dev-console'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-        run: npm run tauri -- build --ci --config apps/dev-console/tauri.conf.json --config '${{ runner.temp }}/tauri.ci.conf.json' --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-      - name: Verify macOS DMG install and startup
-        if: matrix.platform == 'macos'
         run: >-
-          bash scripts/verify-macos-bundle.sh
-          target/${{ matrix.target }}/release/bundle/dmg/${{ matrix.app.product }}_${{ env.BUILD_VERSION }}_universal.dmg
-          '${{ matrix.app.product }}'
-          '${{ matrix.app.binary }}'
-          '${{ matrix.app.identifier }}'
-          '${{ env.BUILD_VERSION }}'
-          '${{ matrix.app.runtime }}'
-      - name: Test RuntimeAtlas macOS package contract
-        if: matrix.app.id == 'runtime-atlas' && matrix.platform == 'macos'
-        run: npm run test:runtime-atlas:macos-package -- target/${{ matrix.target }}/release/bundle/macos/RuntimeAtlas.app
-      - name: Smoke Windows bundle and startup on Server 2022
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: >-
-          ./scripts/verify-windows-bundle.ps1
-          -ProductName '${{ matrix.app.product }}'
-          -MainBinaryName '${{ matrix.app.binary }}'
-          -BundleIdentifier '${{ matrix.app.identifier }}'
-          -Version '${{ env.BUILD_VERSION }}'
-          -RuntimeFeature '${{ matrix.app.runtime }}'
-          -AllowWindowsServerSmoke
-      - name: Create macOS updater manifest
-        if: github.event_name == 'push' && matrix.app.id == 'dev-console' && matrix.platform == 'macos'
+          npm run tauri -- build --ci
+          --config apps/dev-console/tauri.conf.json
+          --config "$RUNNER_TEMP/dev-console.ci.conf.json"
+          --target "$TARGET"
+          --bundles app,dmg
+      - name: Verify DevConsole DMG and create updater manifest
         env:
           TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
-        run: >-
-          node scripts/build-release.mjs
-          --ci-manifest
-          dev-console
-          '${{ matrix.target }}'
-          '${{ env.BUILD_VERSION }}'
-          'https://github.com/${{ github.repository }}/releases/download/v${{ env.BUILD_VERSION }}/DevConsole.app.tar.gz'
-      - name: Create Windows updater manifest
-        if: github.event_name == 'push' && matrix.app.id == 'dev-console' && matrix.platform == 'windows'
-        env:
-          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
-        run: >-
-          node scripts/build-release.mjs
-          --ci-manifest
-          dev-console
-          '${{ matrix.target }}'
-          '${{ env.BUILD_VERSION }}'
-          'https://github.com/${{ github.repository }}/releases/download/v${{ env.BUILD_VERSION }}/DevConsole_${{ env.BUILD_VERSION }}_x64-setup.exe'
-      - name: Preserve verified unsigned package
-        if: github.event_name == 'push'
+        run: |
+          DMG="target/$TARGET/release/bundle/dmg/DevConsole_${BUILD_VERSION}_universal.dmg"
+          bash scripts/verify-macos-bundle.sh "$DMG" DevConsole DevConsole com.kmg0308.devconsole "$BUILD_VERSION" true
+          node scripts/build-release.mjs \
+            --ci-manifest dev-console "$TARGET" "$BUILD_VERSION" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${BUILD_VERSION}/DevConsole.app.tar.gz"
+          cp "$DMG" "$RUNNER_TEMP/release-artifacts/"
+          cp \
+            "target/$TARGET/release/bundle/macos/DevConsole.app.tar.gz" \
+            "target/$TARGET/release/bundle/macos/DevConsole.app.tar.gz.sig" \
+            "target/$TARGET/release/bundle/macos/dev-console-universal-apple-darwin.json" \
+            "$RUNNER_TEMP/updater-artifacts/"
+      - name: Preserve verified unsigned macOS packages
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: unsigned-${{ matrix.app.id }}-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/bundle/${{ matrix.bundle_dir }}/${{ matrix.app.product }}_${{ env.BUILD_VERSION }}_${{ matrix.bundle_suffix }}
+          name: unsigned-macos-universal
+          path: |
+            ${{ runner.temp }}/release-artifacts/TokenMeter_${{ env.BUILD_VERSION }}_universal.dmg
+            ${{ runner.temp }}/release-artifacts/RuntimeAtlas_${{ env.BUILD_VERSION }}_universal.dmg
+            ${{ runner.temp }}/release-artifacts/DevConsole_${{ env.BUILD_VERSION }}_universal.dmg
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
       - name: Preserve macOS updater
-        if: github.event_name == 'push' && matrix.app.id == 'dev-console' && matrix.platform == 'macos'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: updater-dev-console-${{ matrix.target }}
+          name: updater-dev-console-universal-apple-darwin
           path: |
-            target/${{ matrix.target }}/release/bundle/macos/DevConsole.app.tar.gz
-            target/${{ matrix.target }}/release/bundle/macos/DevConsole.app.tar.gz.sig
-            target/${{ matrix.target }}/release/bundle/macos/dev-console-universal-apple-darwin.json
+            ${{ runner.temp }}/updater-artifacts/DevConsole.app.tar.gz
+            ${{ runner.temp }}/updater-artifacts/DevConsole.app.tar.gz.sig
+            ${{ runner.temp }}/updater-artifacts/dev-console-universal-apple-darwin.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Clean macOS bundle outputs before Rust cache save
+        if: always()
+        run: rm -rf target/universal-apple-darwin/release/bundle
+
+  release-windows:
+    if: github.event_name == 'push'
+    # This validates an x64 NSIS package on Windows Server, not Windows 10 22H2.
+    name: Release (Windows Server 2022 x64)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      BUILD_VERSION: 0.3.${{ github.run_number }}
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install Windows Rust target
+        run: rustup target add x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-windows-x64
+          cache-on-failure: true
+      - run: npm ci
+      - run: npm run check
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - name: Prepare clean bundle output and shared sidecars
+        shell: pwsh
+        env:
+          TAURI_ENV_TARGET_TRIPLE: x86_64-pc-windows-msvc
+          TAURI_ENV_DEBUG: 'false'
+        run: |
+          foreach ($dir in @(
+            "target/x86_64-pc-windows-msvc/release/bundle",
+            "$env:RUNNER_TEMP\release-artifacts",
+            "$env:RUNNER_TEMP\updater-artifacts"
+          )) {
+            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\release-artifacts", "$env:RUNNER_TEMP\updater-artifacts" | Out-Null
+          npm run sidecars
+      - name: Build and smoke-verify TokenMeter
+        shell: pwsh
+        run: |
+          node scripts/build-release.mjs --ci-overlay token-meter $env:TARGET $env:BUILD_VERSION bundle "$env:RUNNER_TEMP\token-meter.ci.conf.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run tauri -- build --ci --no-sign --config apps/token-meter/tauri.conf.json --config "$env:RUNNER_TEMP\token-meter.ci.conf.json" --target $env:TARGET --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = "target/$($env:TARGET)/release/bundle/nsis/TokenMeter_$($env:BUILD_VERSION)_x64-setup.exe"
+          ./scripts/verify-windows-bundle.ps1 `
+            -ProductName 'TokenMeter' `
+            -MainBinaryName 'TokenMeter' `
+            -BundleIdentifier 'local.tokenmeter.app' `
+            -Version $env:BUILD_VERSION `
+            -RuntimeFeature 'false' `
+            -InstallerPath $installer `
+            -AllowWindowsServerSmoke
+          Copy-Item $installer "$env:RUNNER_TEMP\release-artifacts\"
+      - name: Build and smoke-verify RuntimeAtlas
+        shell: pwsh
+        run: |
+          node scripts/build-release.mjs --ci-overlay runtime-atlas $env:TARGET $env:BUILD_VERSION bundle "$env:RUNNER_TEMP\runtime-atlas.ci.conf.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run tauri -- build --ci --no-sign --config apps/runtime-atlas/tauri.conf.json --config "$env:RUNNER_TEMP\runtime-atlas.ci.conf.json" --target $env:TARGET --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = "target/$($env:TARGET)/release/bundle/nsis/RuntimeAtlas_$($env:BUILD_VERSION)_x64-setup.exe"
+          ./scripts/verify-windows-bundle.ps1 `
+            -ProductName 'RuntimeAtlas' `
+            -MainBinaryName 'RuntimeAtlas' `
+            -BundleIdentifier 'com.kmg0308.runtimeatlas' `
+            -Version $env:BUILD_VERSION `
+            -RuntimeFeature 'true' `
+            -InstallerPath $installer `
+            -AllowWindowsServerSmoke
+          Copy-Item $installer "$env:RUNNER_TEMP\release-artifacts\"
+      - name: Prepare DevConsole updater overlay
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: |
+          node scripts/build-release.mjs --ci-overlay dev-console $env:TARGET $env:BUILD_VERSION updater "$env:RUNNER_TEMP\dev-console.ci.conf.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build updater-signed DevConsole release
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          npm run tauri -- build --ci --config apps/dev-console/tauri.conf.json --config "$env:RUNNER_TEMP\dev-console.ci.conf.json" --target $env:TARGET --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke-verify DevConsole and create updater manifest
+        shell: pwsh
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: |
+          $installer = "target/$($env:TARGET)/release/bundle/nsis/DevConsole_$($env:BUILD_VERSION)_x64-setup.exe"
+          ./scripts/verify-windows-bundle.ps1 `
+            -ProductName 'DevConsole' `
+            -MainBinaryName 'DevConsole' `
+            -BundleIdentifier 'com.kmg0308.devconsole' `
+            -Version $env:BUILD_VERSION `
+            -RuntimeFeature 'true' `
+            -InstallerPath $installer `
+            -AllowWindowsServerSmoke
+          node scripts/build-release.mjs --ci-manifest dev-console $env:TARGET $env:BUILD_VERSION "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/v$($env:BUILD_VERSION)/DevConsole_$($env:BUILD_VERSION)_x64-setup.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item $installer "$env:RUNNER_TEMP\release-artifacts\"
+          Copy-Item `
+            "target/$($env:TARGET)/release/bundle/nsis/DevConsole_$($env:BUILD_VERSION)_x64-setup.exe.sig", `
+            "target/$($env:TARGET)/release/bundle/nsis/dev-console-x86_64-pc-windows-msvc.json" `
+            "$env:RUNNER_TEMP\updater-artifacts\"
+      - name: Preserve verified unsigned Windows packages
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: unsigned-windows-x64
+          path: |
+            ${{ runner.temp }}/release-artifacts/TokenMeter_${{ env.BUILD_VERSION }}_x64-setup.exe
+            ${{ runner.temp }}/release-artifacts/RuntimeAtlas_${{ env.BUILD_VERSION }}_x64-setup.exe
+            ${{ runner.temp }}/release-artifacts/DevConsole_${{ env.BUILD_VERSION }}_x64-setup.exe
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
       - name: Preserve Windows updater
-        if: github.event_name == 'push' && matrix.app.id == 'dev-console' && matrix.platform == 'windows'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: updater-dev-console-${{ matrix.target }}
+          name: updater-dev-console-x86_64-pc-windows-msvc
           path: |
-            target/${{ matrix.target }}/release/bundle/nsis/DevConsole_${{ env.BUILD_VERSION }}_x64-setup.exe.sig
-            target/${{ matrix.target }}/release/bundle/nsis/dev-console-x86_64-pc-windows-msvc.json
+            ${{ runner.temp }}/updater-artifacts/DevConsole_${{ env.BUILD_VERSION }}_x64-setup.exe.sig
+            ${{ runner.temp }}/updater-artifacts/dev-console-x86_64-pc-windows-msvc.json
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - name: Clean Windows bundle outputs before Rust cache save
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path "target/x86_64-pc-windows-msvc/release/bundle") {
+            Remove-Item -Recurse -Force "target/x86_64-pc-windows-msvc/release/bundle"
+          }
 
   verify:
     if: ${{ always() }}
-    needs: [checks, bundles]
+    needs: [checks, release-macos, release-windows]
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          test "${{ needs.checks.result }}" = success
-          test "${{ needs.bundles.result }}" = success
+      - name: Verify pull request checks
+        if: github.event_name == 'pull_request'
+        run: test "${{ needs.checks.result }}" = success
+      - name: Verify main release jobs
+        if: github.event_name == 'push'
+        run: |
+          test "${{ needs.release-macos.result }}" = success
+          test "${{ needs.release-windows.result }}" = success
 
   publish:
     if: github.event_name == 'push'

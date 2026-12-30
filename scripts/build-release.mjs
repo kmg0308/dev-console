@@ -174,7 +174,10 @@ function ciOverlay(flavor, target, version, mode, env) {
     throw new Error("Automated updater releases are limited to DevConsole");
   }
 
-  const config = { version: numericVersion(version, "CI release version") };
+  const config = {
+    version: numericVersion(version, "CI release version"),
+    build: { beforeBuildCommand: "" },
+  };
   if (mode === "updater") {
     config.bundle = { createUpdaterArtifacts: true };
     if (target === "universal-apple-darwin") {
@@ -1050,6 +1053,7 @@ function selfTest() {
     common,
   ), {
     version: "0.3.64",
+    build: { beforeBuildCommand: "" },
     bundle: { createUpdaterArtifacts: true, macOS: { signingIdentity: "-" } },
     plugins: {
       updater: {
@@ -1064,7 +1068,7 @@ function selfTest() {
     "0.3.64",
     "bundle",
     {},
-  ), { version: "0.3.64" });
+  ), { version: "0.3.64", build: { beforeBuildCommand: "" } });
   assert.throws(
     () => ciOverlay("token-meter", "universal-apple-darwin", "0.3.64", "updater", common),
     /limited to DevConsole/,

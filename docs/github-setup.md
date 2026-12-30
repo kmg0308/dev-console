@@ -4,10 +4,10 @@
 
 `.github/workflows/verify.yml`은 pull request와 `main` push에서 다음을 수행합니다.
 
-- macOS 14와 Windows Server 2022에서 TypeScript build, Rust format·clippy·test
-- 세 flavor의 macOS universal DMG를 임시 설치·기동하고, Windows Server 2022에서 x64 NSIS 설치·기동·제거 smoke를 수행
+- pull request: macOS 15와 Windows Server 2022에서 TypeScript build, JS/release 계약 테스트, Rust format·clippy·test
+- `main` push: 플랫폼별 단일 runner(macOS 15 1대, Windows Server 2022 1대)에서 위 전체 검사를 수행한 뒤 공유 `target/`과 Rust 캐시로 세 flavor의 macOS universal DMG를 임시 설치·기동하고 Windows Server 2022에서 x64 NSIS 설치·기동·제거 smoke를 수행
 
-macOS 14 runner 결과는 macOS 13 실제 동작 증거가 아니며, Windows runner 결과도 Windows용 compile·test·package 증거일 뿐 Windows 10 22H2 실제 동작 증거가 아닙니다. 저장소 보호 규칙은 모든 검사와 bundle job이 성공할 때만 통과하는 aggregate `verify`를 요구합니다. `main` push가 검증을 통과하면 `0.3.<workflow run number>` 버전의 unsigned 설치 파일과 updater 키로 서명한 DevConsole 업데이트를 GitHub Release에 게시합니다. Release 게시 job만 `contents: write` 권한을 사용합니다.
+macOS 15 runner 결과는 macOS 13 실제 동작 증거가 아니며, Windows runner 결과도 Windows용 compile·test·package 증거일 뿐 Windows 10 22H2 실제 동작 증거가 아닙니다. 저장소 보호 규칙은 필수 검사가 성공할 때만 통과하는 aggregate `verify`를 요구합니다. `main` push가 검증을 통과하면 `0.3.<workflow run number>` 버전의 unsigned 설치 파일과 updater 키로 서명한 DevConsole 업데이트를 GitHub Release에 게시합니다. Release 게시 job만 `contents: write` 권한을 사용합니다.
 
 ## Updater와 서명
 

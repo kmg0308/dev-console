@@ -38,5 +38,8 @@ debug = "line-tables-only"
 debug = false
 
 [profile.release]
-lto = true
+lto = "thin"
 strip = true
+
+[profile.release.build-override]
+strip = false
